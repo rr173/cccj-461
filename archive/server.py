@@ -5,6 +5,8 @@
 * 初次把三个分片分别存入不同柜，处理补存（稳定编号、幂等、可由现存分片重建）；
 * 整柜退架许可：按“再坏任一剩余柜仍有至少两种经校验分片”的冗余规则核算；
 * 下载恢复：跳过损坏/不可读分片，用至少两种分片重建并核对原始字节；
+* 展陈服务：权利人/有编号许可管理、节目发布（档案校验 + WAV 格式检查）、
+  按当前授权视图混音的公众播放（单一字节范围、强 ETag、If-Range）、溯源查询；
 * 全部状态落 SQLite，重启后可继续办理并查清放置、许可与执行结果。
 """
 
@@ -20,7 +22,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import client, shards
+from . import client, exhibition, shards
 
 CABINET_TIMEOUT = 3.0
 
@@ -85,6 +87,54 @@ CREATE TABLE IF NOT EXISTS events (
     kind   TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+-- 展陈服务：权利人名单（首次成功发布后固定）
+CREATE TABLE IF NOT EXISTS rights_holders (
+    recording_id TEXT NOT NULL,
+    holder       TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (recording_id, holder)
+);
+CREATE TABLE IF NOT EXISTS rights_frozen (
+    recording_id TEXT PRIMARY KEY,
+    frozen_at    TEXT NOT NULL
+);
+-- 有编号许可：覆盖某录音的一个样本区间；撤回永久生效（revoked_at 非空）
+CREATE TABLE IF NOT EXISTS licenses (
+    license_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    recording_id TEXT NOT NULL,
+    holder       TEXT NOT NULL,
+    start_sample INTEGER NOT NULL,
+    end_sample   INTEGER NOT NULL,
+    created_at   TEXT NOT NULL,
+    revoked_at   TEXT
+);
+-- 节目版次与片段；片段 PCM 落盘于 programs/ 目录，柜离线/重启后仍可播
+CREATE TABLE IF NOT EXISTS program_versions (
+    version_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    published_at    TEXT NOT NULL,
+    program_samples INTEGER NOT NULL,
+    segment_count   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS program_segments (
+    version_id    INTEGER NOT NULL,
+    seg_index     INTEGER NOT NULL,
+    recording_id  TEXT NOT NULL,
+    source_start  INTEGER NOT NULL,
+    source_end    INTEGER NOT NULL,
+    program_start INTEGER NOT NULL,
+    pcm_file      TEXT NOT NULL,
+    PRIMARY KEY (version_id, seg_index)
+);
+-- 发布生效时已有且有效的许可快照：每版只采用这些许可
+CREATE TABLE IF NOT EXISTS version_licenses (
+    version_id INTEGER NOT NULL,
+    license_id INTEGER NOT NULL,
+    PRIMARY KEY (version_id, license_id)
+);
+CREATE TABLE IF NOT EXISTS program_meta (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    current_version INTEGER
+);
 """
 
 
@@ -96,6 +146,54 @@ def content_hash(content: dict) -> str:
     return shards.sha256_hex(
         json.dumps(content, ensure_ascii=False, sort_keys=True).encode("utf-8")
     )
+
+
+def _require_int(name: str, value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("%s 必须是整数" % name)
+    return value
+
+
+def _read_slice(path: str, offset: int, length: int) -> bytes:
+    """按需读取片段文件中的一块（播放时只读响应涉及的音频块）。"""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read(length)
+    if len(data) != length:
+        raise RuntimeError("节目片段文件缺失或损坏: %s" % path)
+    return data
+
+
+def _parse_single_range(header: str, total: int):
+    """解析单一 HTTP 字节范围。
+
+    返回 (start, end_exclusive)；None 表示忽略该头（按无 Range 处理）；
+    "unsatisfiable" 表示语法有效但无法满足（-> 416）。
+    """
+    if not header or not header.startswith("bytes="):
+        return None
+    spec = header[len("bytes="):].strip()
+    if "," in spec or "-" not in spec:
+        return None  # 只支持单一范围；多范围/无法解析时按无 Range 处理
+    a, _, b = spec.partition("-")
+    a, b = a.strip(), b.strip()
+    try:
+        if not a:
+            n = int(b)
+            if n <= 0:
+                return "unsatisfiable"
+            return (max(total - n, 0), total)
+        start = int(a)
+        if start < 0:
+            return None
+        if start >= total:
+            return "unsatisfiable"
+        end = total if not b else min(int(b) + 1, total)
+        if end <= start:
+            return "unsatisfiable"
+        return (start, end)
+    except ValueError:
+        return None
 
 
 class ArchiveBackend:
@@ -119,6 +217,9 @@ class ArchiveBackend:
         conn = self._connect()
         try:
             conn.executescript(SCHEMA)
+            conn.execute(
+                "INSERT OR IGNORE INTO program_meta(id, current_version) VALUES (1, NULL)"
+            )
             conn.commit()
         finally:
             conn.close()
@@ -1065,6 +1166,544 @@ class ArchiveBackend:
         finally:
             conn.close()
 
+    # ================= 展陈服务 =================
+    def _programs_dir(self) -> str:
+        """已发布版次的片段 PCM 落盘目录（与数据库同级，柜离线后仍可播）。"""
+        d = os.path.join(
+            os.path.dirname(os.path.abspath(self.db_path)), "programs"
+        )
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    # ---------------- 权利人与许可 ----------------
+    def register_holder(self, recording_id, holder) -> dict:
+        if not recording_id or not isinstance(recording_id, str):
+            raise ValueError("recording_id 必填")
+        if not holder or not isinstance(holder, str):
+            raise ValueError("holder 必填")
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute(
+                    "SELECT 1 FROM recordings WHERE recording_id=?", (recording_id,)
+                ).fetchone():
+                    raise NotFoundError("未登记的录音: %s" % recording_id)
+                if conn.execute(
+                    "SELECT 1 FROM rights_frozen WHERE recording_id=?", (recording_id,)
+                ).fetchone():
+                    raise ConflictError(
+                        "录音 %s 的权利人名单已在首次成功发布后固定，不能再登记新权利人"
+                        % recording_id
+                    )
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO rights_holders(recording_id, holder, "
+                    "created_at) VALUES (?, ?, ?)",
+                    (recording_id, holder, now_iso()),
+                )
+                status = "registered" if cur.rowcount else "already_registered"
+                self._log(conn, "rights_holder_" + status,
+                          {"recording_id": recording_id, "holder": holder})
+                conn.commit()
+                return {"status": status, "recording_id": recording_id,
+                        "holder": holder}
+            finally:
+                conn.close()
+
+    def rights_info(self, recording_id: str) -> dict:
+        if not recording_id:
+            raise ValueError("缺少 recording_id")
+        conn = self._connect()
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM recordings WHERE recording_id=?", (recording_id,)
+            ).fetchone():
+                raise NotFoundError("未登记的录音: %s" % recording_id)
+            holders = [
+                r["holder"]
+                for r in conn.execute(
+                    "SELECT holder FROM rights_holders WHERE recording_id=? "
+                    "ORDER BY holder",
+                    (recording_id,),
+                ).fetchall()
+            ]
+            frozen = conn.execute(
+                "SELECT frozen_at FROM rights_frozen WHERE recording_id=?",
+                (recording_id,),
+            ).fetchone()
+            licenses = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT license_id, holder, start_sample, end_sample, created_at, "
+                    "revoked_at FROM licenses WHERE recording_id=? ORDER BY license_id",
+                    (recording_id,),
+                ).fetchall()
+            ]
+            for lic in licenses:
+                lic["active"] = lic["revoked_at"] is None
+            return {
+                "recording_id": recording_id,
+                "frozen": frozen is not None,
+                "frozen_at": frozen["frozen_at"] if frozen else None,
+                "holders": holders,
+                "licenses": licenses,
+            }
+        finally:
+            conn.close()
+
+    def create_license(self, recording_id, holder, start, end) -> dict:
+        if not recording_id or not isinstance(recording_id, str):
+            raise ValueError("recording_id 必填")
+        if not holder or not isinstance(holder, str):
+            raise ValueError("holder 必填")
+        s0 = _require_int("start", start)
+        s1 = _require_int("end", end)
+        if s0 < 0 or s1 <= s0:
+            raise ValueError("无效区间：许可区间须满足 0 <= start < end（左闭右开）")
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute(
+                    "SELECT 1 FROM recordings WHERE recording_id=?", (recording_id,)
+                ).fetchone():
+                    raise NotFoundError("未登记的录音: %s" % recording_id)
+                if not conn.execute(
+                    "SELECT 1 FROM rights_holders WHERE recording_id=? AND holder=?",
+                    (recording_id, holder),
+                ).fetchone():
+                    raise ConflictError(
+                        "权利人 %s 未登记为录音 %s 的权利人，不能录入许可"
+                        % (holder, recording_id)
+                    )
+                cur = conn.execute(
+                    "INSERT INTO licenses(recording_id, holder, start_sample, "
+                    "end_sample, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (recording_id, holder, s0, s1, now_iso()),
+                )
+                license_id = cur.lastrowid
+                self._log(conn, "license_recorded", {
+                    "license_id": license_id, "recording_id": recording_id,
+                    "holder": holder, "start": s0, "end": s1,
+                })
+                conn.commit()
+                return {
+                    "status": "recorded",
+                    "license_id": license_id,
+                    "recording_id": recording_id,
+                    "holder": holder,
+                    "start": s0,
+                    "end": s1,
+                }
+            finally:
+                conn.close()
+
+    def revoke_license(self, license_id) -> dict:
+        lid = _require_int("license_id", license_id)
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM licenses WHERE license_id=?", (lid,)
+                ).fetchone()
+                if not row:
+                    raise NotFoundError("许可不存在: %s" % lid)
+                if row["revoked_at"] is not None:
+                    # 撤回是永久的；重复撤回按原结果返回，不产生新的授权视图。
+                    return {
+                        "status": "already_revoked",
+                        "license_id": lid,
+                        "revoked_at": row["revoked_at"],
+                    }
+                ts = now_iso()
+                conn.execute(
+                    "UPDATE licenses SET revoked_at=? WHERE license_id=?", (ts, lid)
+                )
+                self._log(conn, "license_revoked", {
+                    "license_id": lid,
+                    "recording_id": row["recording_id"],
+                    "holder": row["holder"],
+                })
+                conn.commit()
+                return {
+                    "status": "revoked",
+                    "license_id": lid,
+                    "revoked_at": ts,
+                    "recording_id": row["recording_id"],
+                    "holder": row["holder"],
+                }
+            finally:
+                conn.close()
+
+    # ---------------- 发布 ----------------
+    def publish_program(self, payload: dict) -> dict:
+        segments = payload.get("segments") if isinstance(payload, dict) else None
+        if not isinstance(segments, list) or not segments:
+            raise ValueError("segments 必须是非空列表")
+        parsed = []
+        for i, seg in enumerate(segments):
+            if not isinstance(seg, dict):
+                raise ValueError("第 %d 段不是对象" % i)
+            rid = seg.get("recording_id")
+            if not rid or not isinstance(rid, str):
+                raise ValueError("第 %d 段缺少馆藏编号 recording_id" % i)
+            s0 = _require_int("source_start", seg.get("source_start"))
+            s1 = _require_int("source_end", seg.get("source_end"))
+            ps = _require_int("program_start", seg.get("program_start"))
+            if s0 < 0 or s1 <= s0:
+                raise ValueError(
+                    "第 %d 段源区间无效：须满足 0 <= source_start < source_end"
+                    "（左闭右开）" % i
+                )
+            if ps < 0:
+                raise ValueError("第 %d 段节目起点无效：program_start 须 >= 0" % i)
+            parsed.append({
+                "recording_id": rid,
+                "source_start": s0,
+                "source_end": s1,
+                "program_start": ps,
+            })
+        program_samples = max(
+            p["program_start"] + (p["source_end"] - p["source_start"]) for p in parsed
+        )
+        if program_samples > exhibition.MAX_PROGRAM_SAMPLES:
+            raise ValueError(
+                "节目长度超出上限 %d 样本" % exhibition.MAX_PROGRAM_SAMPLES
+            )
+        involved = sorted({p["recording_id"] for p in parsed})
+
+        # 1) 名单检查：参与发布的录音须至少登记一位权利人。
+        #    名单只增不减（冻结后不能加），锁外预检即可，事务内再正式冻结。
+        conn = self._connect()
+        try:
+            for rid in involved:
+                if not conn.execute(
+                    "SELECT 1 FROM recordings WHERE recording_id=?", (rid,)
+                ).fetchone():
+                    raise NotFoundError("未登记的录音: %s" % rid)
+                if not conn.execute(
+                    "SELECT 1 FROM rights_holders WHERE recording_id=? LIMIT 1", (rid,)
+                ).fetchone():
+                    raise ConflictError(
+                        "参与发布的录音须至少登记一位权利人: %s" % rid
+                    )
+        finally:
+            conn.close()
+
+        # 2) 档案校验 + WAV 格式检查（锁外 HTTP；按录音缓存）。
+        #    download() 无法通过档案校验时抛 ConflictError -> 发布失败；
+        #    parse_wav 格式不符时抛 ValueError -> 发布失败。
+        pcm_by_rid = {}
+        for rid in involved:
+            data, _meta = self.download(rid)
+            pcm_by_rid[rid] = exhibition.parse_wav(data)
+        for i, p in enumerate(parsed):
+            n_samples = pcm_by_rid[p["recording_id"]][1]
+            if p["source_end"] > n_samples:
+                raise ValueError(
+                    "第 %d 段源区间超出录音样本数（%d）：[%d, %d)"
+                    % (i, n_samples, p["source_start"], p["source_end"])
+                )
+
+        # 3) 锁内事务：冻结名单、建版、快照有效许可、写片段文件与行、切换节目地址。
+        #    任一步失败整体回滚，播放地址仍指向原版。
+        with self.lock:
+            conn = self._connect()
+            written = []
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for rid in involved:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO rights_frozen(recording_id, frozen_at) "
+                        "VALUES (?, ?)",
+                        (rid, now_iso()),
+                    )
+                cur = conn.execute(
+                    "INSERT INTO program_versions(published_at, program_samples, "
+                    "segment_count) VALUES (?, ?, ?)",
+                    (now_iso(), program_samples, len(parsed)),
+                )
+                version_id = cur.lastrowid
+                for rid in involved:
+                    for row in conn.execute(
+                        "SELECT license_id FROM licenses WHERE recording_id=? "
+                        "AND revoked_at IS NULL",
+                        (rid,),
+                    ).fetchall():
+                        conn.execute(
+                            "INSERT OR IGNORE INTO version_licenses(version_id, "
+                            "license_id) VALUES (?, ?)",
+                            (version_id, row["license_id"]),
+                        )
+                pdir = self._programs_dir()
+                for idx, p in enumerate(parsed):
+                    pcm, _n = pcm_by_rid[p["recording_id"]]
+                    chunk = pcm[2 * p["source_start"]: 2 * p["source_end"]]
+                    fname = "v%d_seg%d.pcm" % (version_id, idx)
+                    fpath = os.path.join(pdir, fname)
+                    tmp = fpath + ".tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(chunk)
+                    os.replace(tmp, fpath)
+                    written.append(fpath)
+                    conn.execute(
+                        "INSERT INTO program_segments(version_id, seg_index, "
+                        "recording_id, source_start, source_end, program_start, "
+                        "pcm_file) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (version_id, idx, p["recording_id"], p["source_start"],
+                         p["source_end"], p["program_start"], fname),
+                    )
+                conn.execute(
+                    "UPDATE program_meta SET current_version=? WHERE id=1",
+                    (version_id,),
+                )
+                self._log(conn, "program_published", {
+                    "version": version_id,
+                    "program_samples": program_samples,
+                    "segments": [dict(p) for p in parsed],
+                })
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                for fpath in written:
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                conn.close()
+        return {
+            "status": "published",
+            "version": version_id,
+            "program_samples": program_samples,
+            "program_seconds": program_samples / exhibition.SAMPLE_RATE,
+            "segments": parsed,
+            "program_url": "/program",
+            "version_url": "/program/versions/%d" % version_id,
+        }
+
+    # ---------------- 播放视图 ----------------
+    def program_view(self, version_id=None):
+        """一次读请求的一致性视图：一个版次 + 一份授权状态。
+
+        所有读取在同一个 SQLite 事务快照内完成；撤回在视图选定后提交，
+        不影响已选定的视图，但之后的新请求会看到新的授权状态。
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            if version_id is None:
+                row = conn.execute(
+                    "SELECT current_version FROM program_meta WHERE id=1"
+                ).fetchone()
+                version_id = row["current_version"] if row else None
+                if version_id is None:
+                    conn.commit()
+                    return None
+            vrow = conn.execute(
+                "SELECT * FROM program_versions WHERE version_id=?", (version_id,)
+            ).fetchone()
+            if not vrow:
+                conn.commit()
+                return None
+            segs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM program_segments WHERE version_id=? "
+                    "ORDER BY seg_index",
+                    (version_id,),
+                ).fetchall()
+            ]
+            holders = {}
+            for rid in sorted({s["recording_id"] for s in segs}):
+                holders[rid] = [
+                    r["holder"]
+                    for r in conn.execute(
+                        "SELECT holder FROM rights_holders WHERE recording_id=? "
+                        "ORDER BY holder",
+                        (rid,),
+                    ).fetchall()
+                ]
+            pool = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT l.license_id, l.recording_id, l.holder, l.start_sample, "
+                    "l.end_sample, l.revoked_at FROM version_licenses vl "
+                    "JOIN licenses l ON l.license_id=vl.license_id "
+                    "WHERE vl.version_id=? ORDER BY l.license_id",
+                    (version_id,),
+                ).fetchall()
+            ]
+            # 授权视图代数：撤回次数单调递增，音频字节变化后旧 ETag 必失效。
+            generation = conn.execute(
+                "SELECT COUNT(*) AS c FROM licenses WHERE revoked_at IS NOT NULL"
+            ).fetchone()["c"]
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "version_id": version_id,
+            "published_at": vrow["published_at"],
+            "program_samples": vrow["program_samples"],
+            "generation": generation,
+            "etag": '"v%dg%d"' % (version_id, generation),
+            "segments": segs,
+            "holders": holders,
+            "pool_licenses": pool,
+        }
+
+    def render_window(self, view: dict, win_start: int, win_end: int) -> bytes:
+        """只读取并混合节目窗口 [win_start, win_end) 涉及的音频块。"""
+        pool_by_rec = {}
+        for lic in view["pool_licenses"]:
+            if lic["revoked_at"] is not None:
+                continue  # 撤回后该许可不再可用于任何版
+            pool_by_rec.setdefault(lic["recording_id"], []).append(
+                (lic["holder"], lic["start_sample"], lic["end_sample"])
+            )
+        pdir = self._programs_dir()
+        contributions = []
+        for seg in view["segments"]:
+            playable = exhibition.playable_source_intervals(
+                seg["source_start"],
+                seg["source_end"],
+                view["holders"].get(seg["recording_id"], []),
+                pool_by_rec.get(seg["recording_id"], []),
+            )
+            for s0, s1 in playable:
+                t0 = seg["program_start"] + (s0 - seg["source_start"])
+                contributions.append((
+                    os.path.join(pdir, seg["pcm_file"]),
+                    s0 - seg["source_start"],
+                    t0,
+                    s1 - s0,
+                ))
+        return exhibition.mix_window(win_start, win_end, contributions, _read_slice)
+
+    # ---------------- 版次与溯源查询 ----------------
+    def list_versions(self) -> dict:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT current_version FROM program_meta WHERE id=1"
+            ).fetchone()
+            current = row["current_version"] if row else None
+            versions = []
+            for v in conn.execute(
+                "SELECT * FROM program_versions ORDER BY version_id"
+            ).fetchall():
+                segs = [
+                    {
+                        "recording_id": r["recording_id"],
+                        "source_start": r["source_start"],
+                        "source_end": r["source_end"],
+                        "program_start": r["program_start"],
+                    }
+                    for r in conn.execute(
+                        "SELECT * FROM program_segments WHERE version_id=? "
+                        "ORDER BY seg_index",
+                        (v["version_id"],),
+                    ).fetchall()
+                ]
+                versions.append({
+                    "version": v["version_id"],
+                    "published_at": v["published_at"],
+                    "program_samples": v["program_samples"],
+                    "segments": segs,
+                })
+            return {"current_version": current, "versions": versions}
+        finally:
+            conn.close()
+
+    def program_sources(self, version_id, start, end) -> dict:
+        """按版次和节目样本区间查询来源，按状态发生变化的位置分段。"""
+        view = self.program_view(version_id)
+        if view is None:
+            raise NotFoundError("版次不存在: %s" % version_id)
+        total = view["program_samples"]
+        if start is None:
+            start = 0
+        if end is None:
+            end = total
+        start = _require_int("start", start)
+        end = _require_int("end", end)
+        if start < 0 or end > total or start >= end:
+            raise ValueError("无效区间：须满足 0 <= start < end <= %d" % total)
+
+        pool_by_rec = {}
+        for lic in view["pool_licenses"]:
+            pool_by_rec.setdefault(lic["recording_id"], []).append(lic)
+
+        # 分段点：查询边界、各段节目边界、各许可边界映射到节目坐标。
+        # 撤回不改变边界（许可区间不变），只改变可播性。
+        points = {start, end}
+        segs = []
+        for seg in view["segments"]:
+            p0 = seg["program_start"]
+            p1 = p0 + (seg["source_end"] - seg["source_start"])
+            if p1 <= start or p0 >= end:
+                continue
+            segs.append((seg, p0, p1))
+            points.add(min(max(p0, start), end))
+            points.add(min(max(p1, start), end))
+            for lic in pool_by_rec.get(seg["recording_id"], []):
+                ls = max(lic["start_sample"], seg["source_start"])
+                le = min(lic["end_sample"], seg["source_end"])
+                if ls >= le:
+                    continue
+                t0 = p0 + (ls - seg["source_start"])
+                t1 = p0 + (le - seg["source_start"])
+                points.add(min(max(t0, start), end))
+                points.add(min(max(t1, start), end))
+        pts = sorted(points)
+
+        spans = []
+        for x, y in zip(pts, pts[1:]):
+            if x >= y:
+                continue
+            sources = []
+            for seg, p0, p1 in segs:
+                if p0 >= y or p1 <= x:
+                    continue
+                s0 = seg["source_start"] + (x - p0)
+                s1 = seg["source_start"] + (y - p0)
+                licenses_by_holder = {}
+                playable = True
+                for holder in view["holders"].get(seg["recording_id"], []):
+                    covering_here = [
+                        lic
+                        for lic in pool_by_rec.get(seg["recording_id"], [])
+                        if lic["holder"] == holder
+                        and lic["start_sample"] <= s0
+                        and s1 <= lic["end_sample"]
+                    ]
+                    # 发布时覆盖该段的许可编号（含之后被撤回的）
+                    licenses_by_holder[holder] = sorted(
+                        lic["license_id"] for lic in covering_here
+                    )
+                    # 当前是否可播：至少一张发布时覆盖且至今未撤回的许可
+                    if not any(lic["revoked_at"] is None for lic in covering_here):
+                        playable = False
+                sources.append({
+                    "recording_id": seg["recording_id"],
+                    "source_start": s0,
+                    "source_end": s1,
+                    "program_start": p0,
+                    "licenses": licenses_by_holder,
+                    "playable": playable,
+                })
+            spans.append({"start": x, "end": y, "sources": sources})
+        return {
+            "version": view["version_id"],
+            "start": start,
+            "end": end,
+            "program_samples": total,
+            "etag": view["etag"],
+            "spans": spans,
+        }
+
 
 class ConflictError(Exception):
     pass
@@ -1162,8 +1801,114 @@ def make_handler(backend: ArchiveBackend, public_base_url: str):
                 ))
             elif method == "GET" and path == "/events":
                 self._json(200, {"events": b.events()})
+            # ---------------- 展陈服务 ----------------
+            elif method == "POST" and path == "/rights/holders":
+                p = self._json_body()
+                self._json(200, b.register_holder(p.get("recording_id"), p.get("holder")))
+            elif method == "GET" and path == "/rights":
+                self._json(200, b.rights_info(qs.get("recording_id", [""])[0]))
+            elif method == "POST" and path == "/rights/licenses":
+                p = self._json_body()
+                self._json(200, b.create_license(
+                    p.get("recording_id"), p.get("holder"),
+                    p.get("start"), p.get("end")))
+            elif method == "POST" and path == "/rights/licenses/revoke":
+                self._json(200, b.revoke_license(self._json_body().get("license_id")))
+            elif method == "POST" and path == "/program/publish":
+                self._json(200, b.publish_program(self._json_body()))
+            elif method == "GET" and path == "/program":
+                self._serve_program_audio(None)
+            elif method == "GET" and path == "/program/versions":
+                self._json(200, b.list_versions())
+            elif method == "GET" and path.startswith("/program/versions/"):
+                parts = path.strip("/").split("/")
+                try:
+                    vid = int(parts[2])
+                except (IndexError, ValueError):
+                    self._json(400, {"error": "版次编号无效: %s" % path})
+                    return
+                if len(parts) == 3:
+                    self._serve_program_audio(vid)
+                elif len(parts) == 4 and parts[3] == "sources":
+                    start = qs.get("start", [None])[0]
+                    end = qs.get("end", [None])[0]
+                    self._json(200, b.program_sources(
+                        vid,
+                        int(start) if start is not None else None,
+                        int(end) if end is not None else None,
+                    ))
+                else:
+                    self._json(404, {"error": "未知路径"})
             else:
                 self._json(404, {"error": "未知路径: %s %s" % (method, path)})
+
+        def _serve_program_audio(self, version_id):
+            """公众播放入口：只提供节目音频（普通 GET / 单一字节范围）。
+
+            一次请求只使用一个版次和一份授权视图；带旧 ETag 的 If-Range
+            返回当前视图的完整响应，避免续传前后两段来自不同授权状态。
+            """
+            view = backend.program_view(version_id)
+            if view is None:
+                self._json(404, {"error": "节目尚未发布或版次不存在"})
+                return
+            total = (
+                exhibition.WAV_HEADER_SIZE
+                + view["program_samples"] * exhibition.BYTES_PER_SAMPLE
+            )
+            etag = view["etag"]
+            span = None
+            range_header = self.headers.get("Range")
+            if range_header:
+                if_range = self.headers.get("If-Range")
+                if if_range is None or if_range.strip() == etag:
+                    parsed = _parse_single_range(range_header, total)
+                    if parsed == "unsatisfiable":
+                        body = json.dumps(
+                            {"error": "范围无法满足"}, ensure_ascii=False
+                        ).encode("utf-8")
+                        self.send_response(416)
+                        self.send_header(
+                            "Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Range", "bytes */%d" % total)
+                        self.send_header("ETag", etag)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if parsed:
+                        span = parsed
+                # If-Range 与当前 ETag 不符 -> 忽略 Range，返回当前视图完整响应
+            if span:
+                bs, be = span
+                status = 206
+            else:
+                bs, be = 0, total
+                status = 200
+            parts = []
+            if bs < exhibition.WAV_HEADER_SIZE:
+                header = exhibition.wav_header(view["program_samples"])
+                parts.append(header[bs:min(be, exhibition.WAV_HEADER_SIZE)])
+            if be > exhibition.WAV_HEADER_SIZE:
+                d0 = max(bs - exhibition.WAV_HEADER_SIZE, 0)
+                d1 = be - exhibition.WAV_HEADER_SIZE
+                s0 = d0 // 2
+                s1 = (d1 + 1) // 2
+                pcm = backend.render_window(view, s0, s1)
+                parts.append(pcm[d0 - 2 * s0: d0 - 2 * s0 + (d1 - d0)])
+            body = b"".join(parts)
+            self.send_response(status)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("ETag", etag)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-cache")
+            if status == 206:
+                self.send_header(
+                    "Content-Range", "bytes %d-%d/%d" % (bs, be - 1, total))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             parsed = urlparse(self.path)

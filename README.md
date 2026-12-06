@@ -6,6 +6,8 @@
 - 管理后端：登记、补存、退架许可、恢复下载、查询，全部状态落 SQLite。
 - 本地柜：独立 HTTP 进程 + 独立磁盘目录，只按「档案编号 + 分片种类」存原始字节。
 - 三种分片任取两种即可重建原件；退架按严格冗余规则发整柜许可；全流程支持幂等与重启续办。
+- 展陈服务：把馆藏录音剪成公开解说节目——权利人/有编号许可管理、按授权视图混音、
+  固定版次、字节范围播放与强 ETag；撤权后历史版立即去掉对应贡献，长度与位置不变。
 
 ---
 
@@ -13,16 +15,19 @@
 
 ```
 archive/
-  shards.py    分片切分 / 校验 / XOR 重建（纯函数，无 IO）
-  cabinet.py   本地柜服务（独立进程、独立目录、故障注入接口）
-  server.py    管理后端（SQLite、幂等请求、退架冗余核算、恢复下载）
-  client.py    标准库 HTTP 小客户端
+  shards.py      分片切分 / 校验 / XOR 重建（纯函数，无 IO）
+  cabinet.py     本地柜服务（独立进程、独立目录、故障注入接口）
+  server.py      管理后端（SQLite、幂等请求、退架冗余核算、恢复下载、展陈服务）
+  exhibition.py  展陈节目：WAV 解析/生成、区间运算、按授权视图窗口化混音（纯函数）
+  client.py      标准库 HTTP 小客户端
 tests/
-  test_archive.py   15 个端到端测试（真实 HTTP + 真实 SQLite + 真实磁盘）
+  test_archive.py      15 个端到端测试（迁移与退架）
+  test_exhibition.py   10 个端到端测试（展陈服务）
 scripts/
   start_all.sh / stop_all.sh   真实进程一键启停
   curl_demo.sh                 curl 走查核心接口
-demo.py        进程内完整剧情演示（停柜/损坏/丢回复/退架/恢复）
+demo.py             进程内完整剧情演示（停柜/损坏/丢回复/退架/恢复）
+demo_exhibition.py  展陈剧情演示（叠放混音/撤权前后/旧 ETag 续传）
 run_tests.py   一键复跑全部测试
 ```
 
@@ -64,7 +69,16 @@ python3 demo.py
 会在临时目录真实启动 1 后端 + 5 柜，依次演示登记、停柜、损坏副本、回复丢失、
 退架被拒/发证/执行、迟到补存被拒、最终恢复。
 
-### 3.3 真实进程方式
+### 3.3 展陈服务剧情演示
+
+```bash
+python3 demo_exhibition.py
+```
+
+演示叠放混音、受访者撤权前后（含历史版）、旧 ETag 续传、迟到许可只用于再发布、
+馆员溯源查询。
+
+### 3.4 真实进程方式
 
 ```bash
 # 启动 1 个后端(8080) + 4 个柜(9101-9104)，数据落在 ./run/data
@@ -192,9 +206,104 @@ python3 -m archive.server --db ./run/data/archive.db --port 8080 \
 
 ---
 
-## 7. 测试覆盖（`run_tests.py`，15 项）
+## 7. 测试覆盖（`run_tests.py`，25 项）
 
+迁移与退架（`tests/test_archive.py`，15 项）：
 奇数长度补零与三种两两重建、原件下载、停柜+损坏仍恢复、无原件 XOR 重建补存、
 回复丢失同号收敛、退架发证与执行、冗余不足被拒且可查、并发退架不共用冗余、
 不可达柜不计依据、同柜多片不独立、后端重启续办、无法恢复明确失败、
 迟到补存不能让退架柜重新入账、柜拒绝无有效许可的删除、不可变编号冲突。
+
+展陈服务（`tests/test_exhibition.py`，10 项）：
+叠放混音与 16 位限幅、空隙填零与同一录音复用、撤权后当前版与历史版同步生效
+（重叠许可逐张撤回）、迟到许可只用于再发布、字节范围与旧 ETag 续传
+（If-Range 不匹配返回完整响应）、柜全离线后尾部范围按块播放 + 重启续播、
+各类发布失败保持原版、名单首次发布后冻结、溯源查询按状态变化分段、重启持久化。
+
+---
+
+## 8. 展陈服务：节目发布、授权视图与公众播放
+
+馆员把馆藏录音剪成一段公开解说节目。源文件与节目均为 **8 kHz、单声道、
+有符号 16 位 PCM WAV**；样本区间**左闭右开、从零编号**。
+
+### 8.1 授权管理
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/rights/holders` | 登记权利人 `{"recording_id": "...", "holder": "..."}`；首次成功发布后名单固定，再登记返回 409 |
+| `GET`  | `/rights?recording_id=...` | 权利人名单（是否已固定）与全部许可 |
+| `POST` | `/rights/licenses` | 录入有编号许可 `{"recording_id", "holder", "start", "end"}`，覆盖该录音的一个样本区间；同一人可给多张重叠许可 |
+| `POST` | `/rights/licenses/revoke` | 永久撤回 `{"license_id": N}`；重复撤回返回 `already_revoked` |
+
+授权语义：
+
+- 参与发布的录音须**至少登记一位权利人**；名单在首次成功发布后固定（许可仍可随时补录）。
+- 某源样本只有在**其所有权利人各自都有许可覆盖**时才参与混音；同一人多张重叠许可取并集。
+- 每一版只采用**发布生效时已有且有效**的许可（发布时快照）；之后新增的许可只用于再发布。
+- 撤回后，只要其中一位权利人已没有该版可用的其他许可覆盖该样本，就去掉这处贡献；
+  该变化对仍可访问的历史版同样生效，节目长度、其他录音与它们的位置保持原样。
+
+### 8.2 发布与播放
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/program/publish` | 发布节目：`{"segments": [{"recording_id", "source_start", "source_end", "program_start"}, ...]}` |
+| `GET`  | `/program` | 公众播放入口：当前版 WAV 音频（只提供节目音频） |
+| `GET`  | `/program/versions` | 版次列表与当前版次 |
+| `GET`  | `/program/versions/{n}` | 固定版次 WAV 音频（按当前授权视图） |
+| `GET`  | `/program/versions/{n}/sources?start=&end=` | 馆员溯源查询（缺省为整首节目） |
+
+- 同一录音可多次使用，也可叠在其他录音上；空隙填零；同一位置把可公开的各段样本相加，
+  最后限制到 16 位取值范围；节目长度到最后一段在节目中的结束位置为止。
+- 发布时逐件做档案校验（分片重建 + 整体校验）与 WAV 格式检查；
+  **无效区间、格式不符或校验不过都发布失败，播放地址仍指向原版**。
+- 成功发布产生可独立访问的固定版次，节目地址切到该版；版次的源片段落盘在后端
+  `programs/` 目录，**原存储柜离线、服务重启后仍可播放**。
+
+### 8.3 范围请求与强 ETag
+
+- `GET /program` 与 `GET /program/versions/{n}` 支持普通 GET 与单一
+  `Range: bytes=a-b`（含 `bytes=a-`、`bytes=-n`），命中返回 `206` 与 `Content-Range`，
+  无法满足返回 `416`。
+- 每个响应带当前视图的**强 ETag**（形如 `"v1g2"`：版次 + 授权视图代数），
+  音频字节变化后旧值失效。
+- `If-Range` 携带旧 ETag 时返回**当前视图的完整响应**（`200`），
+  避免续传前后两段来自不同授权状态；匹配时正常返回 `206`。
+- 一次读请求只使用一个版次和一份授权视图；撤回成功后，选定视图的新请求立即反映撤回，
+  已选定视图的读请求可按原视图完成。
+- 范围请求**只读取并混合响应涉及的音频块**（按段文件 seek 读取），
+  不恢复整份原录音、不重做整首节目再切字节。
+
+### 8.4 溯源查询
+
+`GET /program/versions/1/sources?start=0&end=12000` 按状态发生变化的位置分段返回：
+每个区间内重叠的来源分别列出，含来源编号、对应的源区间、发布时覆盖该段的许可编号
+（按权利人分组，含之后被撤回的）及当前是否可播。
+
+### 8.5 curl 速查
+
+```bash
+# 登记权利人并录入许可（区间左闭右开，样本从零编号）
+curl -s -XPOST localhost:8080/rights/holders \
+  -d '{"recording_id":"REC-1","holder":"受访者甲"}'
+curl -s -XPOST localhost:8080/rights/licenses \
+  -d '{"recording_id":"REC-1","holder":"受访者甲","start":0,"end":8000}'
+
+# 发布：REC-1 的 [0,8000) 放到节目 0 处，REC-2 的 [16000,24000) 叠到 4000 处
+curl -s -XPOST localhost:8080/program/publish -d '{"segments":[
+  {"recording_id":"REC-1","source_start":0,"source_end":8000,"program_start":0},
+  {"recording_id":"REC-2","source_start":16000,"source_end":24000,"program_start":4000}]}'
+
+# 公众播放：完整 GET / 尾部范围 / 带 ETag 的续传
+curl -s -D- -o program.wav localhost:8080/program          # 响应头里有 ETag
+curl -s -H 'Range: bytes=-3200' localhost:8080/program -o tail.bin
+curl -s -D- -H 'Range: bytes=44-1043' -H 'If-Range: "v1g0"' \
+  localhost:8080/program -o part.bin        # ETag 已过期时返回 200 完整响应
+
+# 撤回许可（永久）：当前版与历史版立即反映
+curl -s -XPOST localhost:8080/rights/licenses/revoke -d '{"license_id":1}'
+
+# 馆员溯源
+curl -s 'localhost:8080/program/versions/1/sources?start=0&end=12000'
+```
