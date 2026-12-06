@@ -8,6 +8,8 @@
 - 三种分片任取两种即可重建原件；退架按严格冗余规则发整柜许可；全流程支持幂等与重启续办。
 - 展陈服务：把馆藏录音剪成公开解说节目——权利人/有编号许可管理、按授权视图混音、
   固定版次、字节范围播放与强 ETag；撤权后历史版立即去掉对应贡献，长度与位置不变。
+- 永久除藏：按移交约定以办理单永久除藏一份录音——受理即停止下载/入藏/补存/新节目采用，
+  逐柜实际核实清除（含未入账分片），柜失联不误报完成，恢复上线后凭原单结案。
 
 ---
 
@@ -23,11 +25,14 @@ archive/
 tests/
   test_archive.py      15 个端到端测试（迁移与退架）
   test_exhibition.py   10 个端到端测试（展陈服务）
+  test_deaccession.py  13 个端到端测试（永久除藏）
 scripts/
   start_all.sh / stop_all.sh   真实进程一键启停
   curl_demo.sh                 curl 走查核心接口
+  curl_deaccession.sh          curl 走查永久除藏接口
 demo.py             进程内完整剧情演示（停柜/损坏/丢回复/退架/恢复）
 demo_exhibition.py  展陈剧情演示（叠放混音/撤权前后/旧 ETag 续传）
+demo_deaccession.py 除藏剧情演示（柜失联待确认/恢复上线结案/其他录音仍播）
 run_tests.py   一键复跑全部测试
 ```
 
@@ -78,7 +83,16 @@ python3 demo_exhibition.py
 演示叠放混音、受访者撤权前后（含历史版）、旧 ETag 续传、迟到许可只用于再发布、
 馆员溯源查询。
 
-### 3.4 真实进程方式
+### 3.4 永久除藏剧情演示
+
+```bash
+python3 demo_deaccession.py
+```
+
+演示受理除藏（一台旧柜失联，办理单停在「仍待确认」）、受理即刻停止下载/补存/
+新节目采用、当前版与历史版同步去掉该档案贡献、柜恢复上线后同号重送结案。
+
+### 3.5 真实进程方式
 
 ```bash
 # 启动 1 个后端(8080) + 4 个柜(9101-9104)，数据落在 ./run/data
@@ -172,6 +186,17 @@ python3 -m archive.server --db ./run/data/archive.db --port 8080 \
 | `GET` | `/permits` | 全部许可（`issued` / `executed`）及明细 |
 | `GET` | `/events` | 最近事件流水 |
 
+### 永久除藏（办理单制）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/deaccessions` | 受理/继续办理 `{request_id, recording_id}`；同号同档重送继续同一办理单 |
+| `GET` | `/deaccessions` | 办理单列表（可按 `?request_id=` / `?recording_id=` 过滤） |
+| `GET` | `/deaccessions/{request_id}` | 单查询：状态、仍待确认的柜或素材、逐柜核实明细 |
+| `GET` | `/deaccessions/verify` | 柜删除前回呼核验（柜身份 + 删除授权 + 档案范围），柜专用 |
+
+详细语义与 curl 示例见第 9 节。
+
 ---
 
 ## 5. 柜服务的故障注入接口（仅本机演示用）
@@ -206,7 +231,7 @@ python3 -m archive.server --db ./run/data/archive.db --port 8080 \
 
 ---
 
-## 7. 测试覆盖（`run_tests.py`，25 项）
+## 7. 测试覆盖（`run_tests.py`，38 项）
 
 迁移与退架（`tests/test_archive.py`，15 项）：
 奇数长度补零与三种两两重建、原件下载、停柜+损坏仍恢复、无原件 XOR 重建补存、
@@ -219,6 +244,15 @@ python3 -m archive.server --db ./run/data/archive.db --port 8080 \
 （重叠许可逐张撤回）、迟到许可只用于再发布、字节范围与旧 ETag 续传
 （If-Range 不匹配返回完整响应）、柜全离线后尾部范围按块播放 + 重启续播、
 各类发布失败保持原版、名单首次发布后冻结、溯源查询按状态变化分段、重启持久化。
+
+永久除藏（`tests/test_deaccession.py`，13 项）：
+受理后停止下载/入藏/补存/新节目采用且其他档案不受影响、当前版与历史版同步
+去掉贡献（长度/时间轴/其他录音不变、ETag 失效）、来源查询区分除藏与普通撤回、
+柜失联不报完成且恢复上线后凭原单结案、回复丢失未入账分片一并清除、
+已获退架许可未清空的柜纳入结案核实且许可事后仍可执行、其他档案退架照常、
+同号同档续办与同号改档/重复立单拒绝、迟到补存与重新入藏不能写回、
+后端重启后续办、馆内节目片段清除且其他录音素材与版次保留、
+删除授权核验（伪造/越范围删除被拒）、受理后发布失败不留未计入素材。
 
 ---
 
@@ -307,3 +341,105 @@ curl -s -XPOST localhost:8080/rights/licenses/revoke -d '{"license_id":1}'
 # 馆员溯源
 curl -s 'localhost:8080/program/versions/1/sources?start=0&end=12000'
 ```
+
+---
+
+## 9. 永久除藏：办理单、结案核实与查询
+
+馆员按移交约定提交**档案编号 + 办理单号**，为一份已登记录音办理永久除藏。
+办理单全档唯一、可幂等续办；结案以**每个柜的实际回报**为准，柜失联、
+删除执行后未回包、服务重启都不会误报完成。
+
+### 9.1 受理即生效的冻结
+
+`POST /deaccessions` 受理成功的同一时刻起，该档案：
+
+- **永久停止原件下载**（`GET /recordings/{id}/download` → 409）；
+- **永久停止新的入藏**（同号重新登记 → 409，即使内容一致）；
+- **永久停止补存**（`POST /supplements` → 409；受理前正在办理、
+  因回复丢失处于 `in_progress` 的补存同号重发同样 409，
+  不会让已除藏内容重新可用或写回柜上）；
+- **不能再被新节目采用**（`POST /program/publish` 含该档案 → 409；
+  发布在锁内事务里复查，受理后失败的发布整体回滚，
+  不会在 `programs/` 留下未计入素材）。
+
+已发布的当前版与历史版**继续可访问**：自受理时刻起所有版次去掉该档案的
+声音贡献，各版时间轴、节目长度与其他录音的位置保持原样，仍按现有规则混音；
+音频变化使原 ETag 失效（授权视图代数把除藏计入）。已选定旧视图且取得响应
+内容的请求可按原视图传完。来源查询保留档案编号与坐标，并以
+`deaccessioned: true` 与普通许可撤回区分。
+
+### 9.2 结案核实（可重入的一轮）
+
+受理时即跑一轮结案核实；未结案的办理单在**同号同档重送**时再跑一轮：
+
+1. **逐柜核实**：受理时已登记的每个柜（快照留存）都要确认已无该档案分片，
+   受理后新登记的柜一并核实。包括**已获退架许可但尚未清空**的柜。
+2. **以柜的实际列表为准**：先 `GET /shards?recording=` 列出实存分片——
+   实际写入却因回复丢失**未记入放置账**的分片也在清除范围——逐片删除后
+   再列表复核，**只有柜明确回报为空才计为已确认**；
+   账上无副本、柜超时都**不能**记为已清除。
+3. **删除授权**：每办理单每柜一张删除授权（`deaccession_permits`），
+   柜删除前回呼 `GET /deaccessions/verify` 核验柜身份、授权与档案范围；
+   授权只覆盖本单档案，**删除范围只到这份档案**，伪造或越范围一律 403。
+4. **馆内素材**：清除服务保存的该录音节目片段（`programs/` 下对应 pcm 文件）
+   及办理中产生的副本（`.tmp` 残留）；其他录音的素材与可播放版次保留。
+   这里的清除指服务所管理文件中的可读内容，不含外部备份与磁盘残留。
+5. 全部柜确认 **且** 馆内素材清除 → 状态置 `completed`（实际结案）；
+   否则保持 `accepted`，`pending` 明确列出仍待确认的柜或素材。
+
+结案核实分「锁内备单 → 锁外柜通讯 → 锁内回写」三段，柜的核验回呼只读，
+不会与结案线程互锁；后端重启后凭同一办理单继续核实。
+
+### 9.3 幂等规则
+
+- **同号同档重送**：继续同一办理单（已结案则直接返回结案结果）；
+- **同号改档**：409 拒绝；
+- **同一档案已有办理单**：409 拒绝重复立单，响应指明已有办理单号。
+
+### 9.4 办理单查询
+
+`GET /deaccessions/{request_id}` 返回示例：
+
+```json
+{
+  "request_id": "DAC-0001",
+  "recording_id": "REC-1",
+  "status": "accepted",                  // accepted=已受理 | completed=实际结案
+  "accepted_at": "2026-12-06T09:00:00+00:00",
+  "completed_at": null,
+  "cabinets_at_acceptance": ["cab-1", "cab-2", "cab-3", "cab-4"],
+  "pending": {"cabinets": ["cab-3"], "program_assets": false},
+  "cabinets": [
+    {"cabinet_id": "cab-1", "permit_id": "dpermit-...", "confirmed": true,
+     "found": ["first"], "deleted": ["first"], "remaining": []},
+    {"cabinet_id": "cab-3", "permit_id": "dpermit-...", "confirmed": false,
+     "note": "柜不可达，无法核实: ..."}
+  ],
+  "assets": {"cleared": true, "files": ["v1_seg0.pcm"],
+             "removed": ["v1_seg0.pcm"], "errors": []}
+}
+```
+
+### 9.5 curl 速查
+
+```bash
+# 受理（或同号同档重送以继续办理）
+curl -s -XPOST localhost:8080/deaccessions \
+  -d '{"request_id":"DAC-0001","recording_id":"REC-1"}'
+
+# 办理单查询：状态 / 仍待确认的柜或素材 / 逐柜明细
+curl -s localhost:8080/deaccessions/DAC-0001
+curl -s 'localhost:8080/deaccessions?recording_id=REC-1'
+
+# 受理后的冻结效果（均为 409）
+curl -s localhost:8080/recordings/REC-1/download
+curl -s -XPOST localhost:8080/supplements \
+  -d '{"request_id":"sup-9","recording_id":"REC-1","shard_type":"first","target_cabinet":"cab-4"}'
+
+# 已发布版本仍可访问，贡献已去掉；溯源可区分除藏
+curl -s localhost:8080/program/versions/1 -o v1.wav
+curl -s 'localhost:8080/program/versions/1/sources?start=0&end=12000'
+```
+
+一键走查：`./scripts/start_all.sh` 之后执行 `./scripts/curl_deaccession.sh`。

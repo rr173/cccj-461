@@ -135,6 +135,26 @@ CREATE TABLE IF NOT EXISTS program_meta (
     id              INTEGER PRIMARY KEY CHECK (id = 1),
     current_version INTEGER
 );
+-- 永久除藏办理单：一份档案全馆只此一单；受理后永久停止下载/入藏/补存/新节目采用
+CREATE TABLE IF NOT EXISTS deaccessions (
+    request_id    TEXT PRIMARY KEY,
+    recording_id  TEXT NOT NULL UNIQUE,    -- 同一档案不能重复立单
+    status        TEXT NOT NULL,           -- accepted | completed
+    accepted_at   TEXT NOT NULL,
+    completed_at  TEXT,
+    cabinets_json TEXT NOT NULL,           -- 受理时已登记柜清单快照
+    detail_json   TEXT                     -- 最近一轮结案核实明细
+);
+-- 除藏删除授权：每办理单每柜一张；柜删除前回呼 /deaccessions/verify 核验身份与授权
+CREATE TABLE IF NOT EXISTS deaccession_permits (
+    permit_id   TEXT PRIMARY KEY,
+    request_id  TEXT NOT NULL,
+    cabinet_id  TEXT NOT NULL,
+    status      TEXT NOT NULL,             -- issued | executed
+    created_at  TEXT NOT NULL,
+    executed_at TEXT,
+    UNIQUE (request_id, cabinet_id)
+);
 """
 
 
@@ -351,6 +371,13 @@ class ArchiveBackend:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if conn.execute(
+                    "SELECT 1 FROM deaccessions WHERE recording_id=?",
+                    (recording_id,),
+                ).fetchone():
+                    raise ConflictError(
+                        "档案 %s 已受理永久除藏，停止新的入藏" % recording_id
+                    )
                 old = conn.execute(
                     "SELECT length, checksum FROM recordings WHERE recording_id=?",
                     (recording_id,),
@@ -554,6 +581,16 @@ class ArchiveBackend:
                 ).fetchone()
                 if not rec:
                     raise NotFoundError("未登记的录音: %s" % recording_id)
+                # 已受理永久除藏的档案：停止一切补存办理。检查放在幂等重放之前，
+                # 保证受理前正在办理的补存（含回复丢失的 in_progress 单）重发时
+                # 也不会把已除藏内容写回柜上或重新计入账面。
+                if conn.execute(
+                    "SELECT 1 FROM deaccessions WHERE recording_id=?",
+                    (recording_id,),
+                ).fetchone():
+                    raise ConflictError(
+                        "档案 %s 已受理永久除藏，停止一切补存办理" % recording_id
+                    )
                 if shard_type not in shards.SHARD_TYPES:
                     raise ValueError("未知分片种类: %r" % shard_type)
                 base_url = self._cabinet_url(conn, target)
@@ -980,6 +1017,384 @@ class ArchiveBackend:
             "results": results,
         }
 
+    # ---------------- 永久除藏 ----------------
+    def deaccession(self, payload: dict, verify_base_url: str) -> tuple:
+        """受理/继续办理一份录音的永久除藏（办理单制，幂等）。
+
+        * 同号同档重送：继续同一办理单（未结案则再跑一轮结案核实）；
+        * 同号改档：409 拒绝；同一档案已有办理单：409 拒绝重复立单；
+        * 受理即跑一轮结案核实：全部柜在线且无残留时一单到底直接结案。
+        """
+        request_id = payload.get("request_id")
+        recording_id = payload.get("recording_id")
+        if not request_id or not isinstance(request_id, str):
+            raise ValueError("永久除藏必须带稳定办理单号 request_id")
+        if not recording_id or not isinstance(recording_id, str):
+            raise ValueError("永久除藏必须带档案编号 recording_id")
+        # 第一段（锁内）：立单或取原单。
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute(
+                    "SELECT 1 FROM recordings WHERE recording_id=?", (recording_id,)
+                ).fetchone():
+                    raise NotFoundError("未登记的录音: %s" % recording_id)
+                row = conn.execute(
+                    "SELECT * FROM deaccessions WHERE request_id=?", (request_id,)
+                ).fetchone()
+                if row:
+                    if row["recording_id"] != recording_id:
+                        raise ConflictError(
+                            "办理单号 %s 已用于档案 %s，同号改档拒绝"
+                            % (request_id, row["recording_id"])
+                        )
+                else:
+                    dup = conn.execute(
+                        "SELECT request_id FROM deaccessions WHERE recording_id=?",
+                        (recording_id,),
+                    ).fetchone()
+                    if dup:
+                        raise ConflictError(
+                            "档案 %s 已有除藏办理单 %s，同一档案不能重复立单"
+                            % (recording_id, dup["request_id"])
+                        )
+                    snapshot = [
+                        r["cabinet_id"]
+                        for r in conn.execute(
+                            "SELECT cabinet_id FROM cabinets ORDER BY cabinet_id"
+                        ).fetchall()
+                    ]
+                    conn.execute(
+                        "INSERT INTO deaccessions(request_id, recording_id, status, "
+                        "accepted_at, cabinets_json) VALUES (?, ?, 'accepted', ?, ?)",
+                        (request_id, recording_id, now_iso(),
+                         json.dumps(snapshot, ensure_ascii=False)),
+                    )
+                    self._log(conn, "deaccession_accepted", {
+                        "request_id": request_id,
+                        "recording_id": recording_id,
+                        "cabinets": snapshot,
+                    })
+                    row = conn.execute(
+                        "SELECT * FROM deaccessions WHERE request_id=?", (request_id,)
+                    ).fetchone()
+                status = row["status"]
+                conn.commit()
+            finally:
+                conn.close()
+        if status == "completed":
+            # 同号同档重送：已结案的直接返回结案结果，不再触动柜。
+            return 200, self.get_deaccession(request_id)
+        # 第二段：跑一轮结案核实（柜通讯在锁外，可重入）。
+        return 200, self._deaccession_round(request_id, verify_base_url)
+
+    def _deaccession_round(self, request_id: str, verify_base_url: str) -> dict:
+        """结案核实的一轮：逐柜确认该档案分片已清除 + 清除馆内素材。
+
+        可重入：柜失联、删除执行后未回包、服务重启后，凭同一办理单重跑本过程
+        即可继续。只有柜明确回报「该档案已无分片」才计为已确认——账面有无副本、
+        柜是否超时都不作为已清除的依据。
+        """
+        # 第一段（锁内）：读单、为每个待核实柜备好删除授权、取出素材清单。
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM deaccessions WHERE request_id=?", (request_id,)
+                ).fetchone()
+                if not row:
+                    raise NotFoundError("除藏办理单不存在: %s" % request_id)
+                if row["status"] == "completed":
+                    result = self._deaccession_response(dict(row))
+                    conn.commit()
+                    return result
+                recording_id = row["recording_id"]
+                snapshot = set(json.loads(row["cabinets_json"]))
+                cabinets = {
+                    r["cabinet_id"]: r["base_url"]
+                    for r in conn.execute(
+                        "SELECT cabinet_id, base_url FROM cabinets"
+                    ).fetchall()
+                }
+                # 受理时已登记的每个柜都要核实；受理后新登记的柜一并核实（更保守，
+                # 绝不因柜清单变化而漏掉可能藏有分片的柜）。
+                targets = sorted(snapshot | set(cabinets))
+                permits = {}
+                for cid in targets:
+                    prow = conn.execute(
+                        "SELECT permit_id FROM deaccession_permits "
+                        "WHERE request_id=? AND cabinet_id=?",
+                        (request_id, cid),
+                    ).fetchone()
+                    if prow:
+                        permits[cid] = prow["permit_id"]
+                        continue
+                    pid = "dpermit-%s" % uuid.uuid4().hex
+                    conn.execute(
+                        "INSERT INTO deaccession_permits(permit_id, request_id, "
+                        "cabinet_id, status, created_at) "
+                        "VALUES (?, ?, ?, 'issued', ?)",
+                        (pid, request_id, cid, now_iso()),
+                    )
+                    permits[cid] = pid
+                asset_files = [
+                    r["pcm_file"]
+                    for r in conn.execute(
+                        "SELECT DISTINCT pcm_file FROM program_segments "
+                        "WHERE recording_id=? ORDER BY pcm_file",
+                        (recording_id,),
+                    ).fetchall()
+                ]
+                conn.commit()
+            finally:
+                conn.close()
+
+        # 第二段（锁外）：逐柜通讯。柜删除前会回呼 /deaccessions/verify 核验
+        # 柜身份与删除授权，回呼只读且不进本锁，不会自死锁。
+        verify_url = verify_base_url.rstrip("/") + "/deaccessions/verify"
+        reports = []
+        for cid in targets:
+            report = {
+                "cabinet_id": cid,
+                "permit_id": permits[cid],
+                "confirmed": False,
+            }
+            base = cabinets.get(cid)
+            if not base:
+                report["note"] = "柜登记已不存在，无法核实"
+                reports.append(report)
+                continue
+            base = base.rstrip("/")
+            try:
+                listing = client.http_get_json(
+                    base + "/shards", {"recording": recording_id},
+                    timeout=CABINET_TIMEOUT,
+                )
+            except Exception as exc:
+                report["note"] = "柜不可达，无法核实: %s" % exc
+                reports.append(report)
+                continue
+            # 以柜的实际列表为准：实际写入却因回复丢失未入账的分片也在清除范围。
+            found = list(listing.get("shards", []))
+            report["found"] = found
+            deleted, errors = [], []
+            for stype in found:
+                try:
+                    status, body, _ = client.http_post(
+                        base + "/delete",
+                        {
+                            "recording": recording_id,
+                            "type": stype,
+                            "permit": permits[cid],
+                            "verify": verify_url,
+                        },
+                        timeout=CABINET_TIMEOUT,
+                    )
+                    if status >= 400:
+                        errors.append("%s: HTTP %s %s" % (
+                            stype, status, body[:120].decode("utf-8", "replace")))
+                    else:
+                        deleted.append(stype)
+                except Exception as exc:
+                    # 执行后未回包：不作为失败定论，下面的复核列表给出结论。
+                    errors.append("%s: %s" % (stype, exc))
+            if deleted:
+                report["deleted"] = deleted
+            if errors:
+                report["delete_errors"] = errors
+            # 复核：只有柜明确回报「该档案已无分片」才确认。
+            try:
+                relist = client.http_get_json(
+                    base + "/shards", {"recording": recording_id},
+                    timeout=CABINET_TIMEOUT,
+                )
+                remaining = list(relist.get("shards", []))
+            except Exception as exc:
+                remaining = None
+                report["note"] = "删除后复核失败: %s" % exc
+            if remaining is not None:
+                report["remaining"] = remaining
+                report["confirmed"] = not remaining
+            reports.append(report)
+
+        # 馆内素材：清除这份录音的节目片段及办理中产生的副本（.tmp 残留）。
+        # 只动这一份录音的文件，其他录音的素材与可播放版次不受影响。
+        pdir = self._programs_dir()
+        removed, asset_errors = [], []
+        for fname in asset_files:
+            for path in (os.path.join(pdir, fname),
+                         os.path.join(pdir, fname + ".tmp")):
+                try:
+                    os.remove(path)
+                    removed.append(os.path.basename(path))
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    asset_errors.append("%s: %s" % (fname, exc))
+        assets = {
+            "cleared": not asset_errors,
+            "files": asset_files,
+            "removed": removed,
+            "errors": asset_errors,
+        }
+
+        # 第三段（锁内）：回写核实结果；全部柜确认且素材清除才实际结案。
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for report in reports:
+                    if not report["confirmed"]:
+                        continue
+                    cid = report["cabinet_id"]
+                    # 柜已确认无分片 -> 账面副本同步移除（含退架许可未清空的柜）。
+                    conn.execute(
+                        "DELETE FROM copies WHERE recording_id=? AND cabinet_id=?",
+                        (recording_id, cid),
+                    )
+                    conn.execute(
+                        "UPDATE deaccession_permits SET status='executed', "
+                        "executed_at=? WHERE permit_id=?",
+                        (now_iso(), report["permit_id"]),
+                    )
+                all_confirmed = all(r["confirmed"] for r in reports)
+                done = all_confirmed and assets["cleared"]
+                detail = {
+                    "round_at": now_iso(),
+                    "cabinets": reports,
+                    "assets": assets,
+                }
+                if done:
+                    conn.execute(
+                        "UPDATE deaccessions SET status='completed', completed_at=?, "
+                        "detail_json=? WHERE request_id=?",
+                        (now_iso(), json.dumps(detail, ensure_ascii=False),
+                         request_id),
+                    )
+                    self._log(conn, "deaccession_completed", {
+                        "request_id": request_id, "recording_id": recording_id,
+                    })
+                else:
+                    conn.execute(
+                        "UPDATE deaccessions SET detail_json=? WHERE request_id=?",
+                        (json.dumps(detail, ensure_ascii=False), request_id),
+                    )
+                    self._log(conn, "deaccession_pending", {
+                        "request_id": request_id,
+                        "recording_id": recording_id,
+                        "pending_cabinets": [
+                            r["cabinet_id"] for r in reports if not r["confirmed"]
+                        ],
+                        "assets_cleared": assets["cleared"],
+                    })
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM deaccessions WHERE request_id=?", (request_id,)
+                ).fetchone()
+                return self._deaccession_response(dict(row))
+            finally:
+                conn.close()
+
+    def _deaccession_response(self, row: dict) -> dict:
+        """办理单对外视图：可区分已受理 / 仍待确认的柜或素材 / 实际结案。"""
+        detail = json.loads(row["detail_json"]) if row.get("detail_json") else None
+        if detail:
+            cabinets = detail["cabinets"]
+            pending_cabs = [
+                c["cabinet_id"] for c in cabinets if not c.get("confirmed")
+            ]
+            assets = detail["assets"]
+            pending_assets = not assets.get("cleared")
+        else:
+            # 尚未跑过任何一轮（理论上受理即跑，这里兜底）：全部快照柜待确认。
+            cabinets = []
+            pending_cabs = sorted(json.loads(row["cabinets_json"]))
+            assets = {"cleared": False, "files": [], "removed": [], "errors": []}
+            pending_assets = True
+        return {
+            "request_id": row["request_id"],
+            "recording_id": row["recording_id"],
+            "status": row["status"],
+            "accepted_at": row["accepted_at"],
+            "completed_at": row["completed_at"],
+            "cabinets_at_acceptance": sorted(json.loads(row["cabinets_json"])),
+            "pending": {
+                "cabinets": pending_cabs,
+                "program_assets": pending_assets,
+            },
+            "cabinets": cabinets,
+            "assets": assets,
+        }
+
+    def get_deaccession(self, request_id: str) -> dict:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM deaccessions WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if not row:
+                raise NotFoundError("除藏办理单不存在: %s" % request_id)
+            return self._deaccession_response(dict(row))
+        finally:
+            conn.close()
+
+    def list_deaccessions(self, request_id=None, recording_id=None):
+        conn = self._connect()
+        try:
+            sql = "SELECT * FROM deaccessions"
+            clauses, params = [], []
+            if request_id:
+                clauses.append("request_id=?")
+                params.append(request_id)
+            if recording_id:
+                clauses.append("recording_id=?")
+                params.append(recording_id)
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY accepted_at"
+            return [
+                self._deaccession_response(dict(r))
+                for r in conn.execute(sql, params).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    def verify_deaccession_permit(self, cabinet_id: str, recording_id: str,
+                                  shard_type: str, permit_id: str) -> dict:
+        """供柜在除藏删除前回呼核验（只读，使用独立连接，避免与结案线程互锁）。
+
+        核验三点：授权真实存在且属于该柜（柜的身份）、授权对应办理单的档案
+        正是本次删除对象（删除范围只到这份档案）、分片种类合法。
+        """
+        conn = self._connect()
+        try:
+            permit = conn.execute(
+                "SELECT * FROM deaccession_permits WHERE permit_id=?", (permit_id,)
+            ).fetchone()
+            if not permit or permit["cabinet_id"] != cabinet_id:
+                return {"valid": False, "reason": "除藏删除授权不存在或不属于该柜"}
+            row = conn.execute(
+                "SELECT recording_id FROM deaccessions WHERE request_id=?",
+                (permit["request_id"],),
+            ).fetchone()
+            if not row or row["recording_id"] != recording_id:
+                return {
+                    "valid": False,
+                    "reason": "授权不含该档案（删除范围只到办理单指定的档案）",
+                }
+            if shard_type not in shards.SHARD_TYPES:
+                return {"valid": False, "reason": "未知分片种类"}
+            return {
+                "valid": True,
+                "permit_id": permit_id,
+                "request_id": permit["request_id"],
+                "permit_status": permit["status"],
+            }
+        finally:
+            conn.close()
+
     # ---------------- 恢复下载 ----------------
     def download(self, recording_id: str) -> tuple:
         conn = self._connect()
@@ -989,6 +1404,15 @@ class ArchiveBackend:
             ).fetchone()
             if not rec:
                 raise NotFoundError("未登记的录音: %s" % recording_id)
+            deacc = conn.execute(
+                "SELECT request_id FROM deaccessions WHERE recording_id=?",
+                (recording_id,),
+            ).fetchone()
+            if deacc:
+                raise ConflictError(
+                    "档案 %s 已按办理单 %s 永久除藏，原件下载永久停止"
+                    % (recording_id, deacc["request_id"])
+                )
             verified, problems = self._verified_copies(conn, recording_id)
         finally:
             conn.close()
@@ -1042,12 +1466,18 @@ class ArchiveBackend:
                 live_ok.update((stype, c) for c in cabs)
             for c in copies:
                 c["live_verified"] = (c["shard_type"], c["cabinet_id"]) in live_ok
+            deacc = conn.execute(
+                "SELECT request_id, status FROM deaccessions WHERE recording_id=?",
+                (recording_id,),
+            ).fetchone()
             return {
                 "recording_id": recording_id,
                 "length": rec["length"],
                 "checksum": rec["checksum"],
                 "copies": copies,
                 "problems": problems,
+                "deaccessioned": deacc is not None,
+                "deaccession_request_id": deacc["request_id"] if deacc else None,
             }
         finally:
             conn.close()
@@ -1382,6 +1812,12 @@ class ArchiveBackend:
                     "SELECT 1 FROM recordings WHERE recording_id=?", (rid,)
                 ).fetchone():
                     raise NotFoundError("未登记的录音: %s" % rid)
+                if conn.execute(
+                    "SELECT 1 FROM deaccessions WHERE recording_id=?", (rid,)
+                ).fetchone():
+                    raise ConflictError(
+                        "档案 %s 已受理永久除藏，不能再被新节目采用" % rid
+                    )
                 if not conn.execute(
                     "SELECT 1 FROM rights_holders WHERE recording_id=? LIMIT 1", (rid,)
                 ).fetchone():
@@ -1413,6 +1849,16 @@ class ArchiveBackend:
             written = []
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                # 锁内复查除藏状态：锁外下载校验之后、本事务之前受理的除藏
+                # 也必须拦住，保证正在办理的发布不会把已除藏内容写进新版，
+                # 也不会在 programs/ 留下未计入素材（异常时整体回滚并清理文件）。
+                for rid in involved:
+                    if conn.execute(
+                        "SELECT 1 FROM deaccessions WHERE recording_id=?", (rid,)
+                    ).fetchone():
+                        raise ConflictError(
+                            "档案 %s 已受理永久除藏，不能再被新节目采用" % rid
+                        )
                 for rid in involved:
                     conn.execute(
                         "INSERT OR IGNORE INTO rights_frozen(recording_id, frozen_at) "
@@ -1536,10 +1982,19 @@ class ArchiveBackend:
                     (version_id,),
                 ).fetchall()
             ]
-            # 授权视图代数：撤回次数单调递增，音频字节变化后旧 ETag 必失效。
+            # 授权视图代数：撤回次数与除藏单数都单调递增，
+            # 音频字节变化后旧 ETag 必失效。
             generation = conn.execute(
-                "SELECT COUNT(*) AS c FROM licenses WHERE revoked_at IS NOT NULL"
+                "SELECT (SELECT COUNT(*) FROM licenses WHERE revoked_at IS NOT NULL) "
+                "+ (SELECT COUNT(*) FROM deaccessions) AS c"
             ).fetchone()["c"]
+            # 已受理永久除藏的录音：自受理时刻起，所有版次去掉其声音贡献。
+            deaccessioned = {
+                r["recording_id"]
+                for r in conn.execute(
+                    "SELECT recording_id FROM deaccessions"
+                ).fetchall()
+            }
             conn.commit()
         finally:
             conn.close()
@@ -1552,6 +2007,7 @@ class ArchiveBackend:
             "segments": segs,
             "holders": holders,
             "pool_licenses": pool,
+            "deaccessioned": deaccessioned,
         }
 
     def render_window(self, view: dict, win_start: int, win_end: int) -> bytes:
@@ -1565,7 +2021,10 @@ class ArchiveBackend:
             )
         pdir = self._programs_dir()
         contributions = []
+        deaccessioned = view.get("deaccessioned") or set()
         for seg in view["segments"]:
+            if seg["recording_id"] in deaccessioned:
+                continue  # 已除藏：所有版次自受理时刻起去掉其贡献
             playable = exhibition.playable_source_intervals(
                 seg["source_start"],
                 seg["source_end"],
@@ -1686,6 +2145,13 @@ class ArchiveBackend:
                     # 当前是否可播：至少一张发布时覆盖且至今未撤回的许可
                     if not any(lic["revoked_at"] is None for lic in covering_here):
                         playable = False
+                # 除藏与普通许可撤回可区分：deaccessioned 单独标记，
+                # 档案编号与坐标保留，可播性同样去掉。
+                is_deaccessioned = (
+                    seg["recording_id"] in view.get("deaccessioned", ())
+                )
+                if is_deaccessioned:
+                    playable = False
                 sources.append({
                     "recording_id": seg["recording_id"],
                     "source_start": s0,
@@ -1693,6 +2159,7 @@ class ArchiveBackend:
                     "program_start": p0,
                     "licenses": licenses_by_holder,
                     "playable": playable,
+                    "deaccessioned": is_deaccessioned,
                 })
             spans.append({"start": x, "end": y, "sources": sources})
         return {
@@ -1801,6 +2268,29 @@ def make_handler(backend: ArchiveBackend, public_base_url: str):
                 ))
             elif method == "GET" and path == "/events":
                 self._json(200, {"events": b.events()})
+            # ---------------- 永久除藏 ----------------
+            elif method == "POST" and path == "/deaccessions":
+                # 受理或继续办理：同号同档重送即按原单再跑一轮结案核实。
+                base = getattr(self.server, "public_base_url", None) or public_base_url
+                code, resp = b.deaccession(self._json_body(), base)
+                self._json(code, resp)
+            elif method == "GET" and path == "/deaccessions":
+                self._json(200, {"deaccessions": b.list_deaccessions(
+                    qs.get("request_id", [None])[0],
+                    qs.get("recording_id", [None])[0])})
+            elif method == "GET" and path == "/deaccessions/verify":
+                self._json(200, b.verify_deaccession_permit(
+                    qs.get("cabinet", [""])[0],
+                    qs.get("recording", [""])[0],
+                    qs.get("type", [""])[0],
+                    qs.get("permit", [""])[0],
+                ))
+            elif method == "GET" and path.startswith("/deaccessions/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 2:
+                    self._json(200, b.get_deaccession(parts[1]))
+                else:
+                    self._json(404, {"error": "未知路径"})
             # ---------------- 展陈服务 ----------------
             elif method == "POST" and path == "/rights/holders":
                 p = self._json_body()
