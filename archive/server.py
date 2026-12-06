@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import client, exhibition, shards
+from . import client, collab, exhibition, shards
 
 CABINET_TIMEOUT = 3.0
 
@@ -155,6 +155,58 @@ CREATE TABLE IF NOT EXISTS deaccession_permits (
     executed_at TEXT,
     UNIQUE (request_id, cabinet_id)
 );
+-- ================= 协作审听：稿件版本 DAG =================
+-- 稿件版本：不可变；单父（另存）或双父（合稿），整体构成 DAG。
+CREATE TABLE IF NOT EXISTS script_versions (
+    version_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at   TEXT NOT NULL,
+    parent_a     INTEGER,                  -- 另存时的唯一父版；合稿时为两版之一
+    parent_b     INTEGER,                  -- 仅合稿非空
+    merge_base   INTEGER,                  -- 仅合稿非空：指定的最近共同底稿
+    origin       TEXT NOT NULL,            -- save | merge
+    note         TEXT,
+    merge_request_id TEXT                  -- 合稿办理单号（幂等重放）
+);
+-- 稿件片段：seg_id 全局自增，整份稿修订历史中不重复分配、永不复用；
+-- 同一编号在引用它的每个版本各有一行，删除只意味着新版本不再引用该编号。
+CREATE TABLE IF NOT EXISTS script_segments (
+    row_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    seg_id        INTEGER NOT NULL,
+    version_id    INTEGER NOT NULL,
+    seg_index     INTEGER NOT NULL,
+    recording_id  TEXT NOT NULL,
+    source_start  INTEGER NOT NULL,
+    source_end    INTEGER NOT NULL,
+    program_start INTEGER NOT NULL,
+    UNIQUE (version_id, seg_index)
+);
+CREATE INDEX IF NOT EXISTS idx_script_segments_version
+    ON script_segments(version_id);
+CREATE INDEX IF NOT EXISTS idx_script_segments_seg
+    ON script_segments(seg_id);
+-- 全局片段编号分配序列（编号在整份稿修订历史中不重复、不复用）。
+CREATE TABLE IF NOT EXISTS script_segment_seq (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_seg_id INTEGER NOT NULL
+);
+-- 审听意见：对某版节目长度内的样本区间签署，可按编号撤回；只针对剪辑编排。
+CREATE TABLE IF NOT EXISTS script_reviews (
+    review_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_id     INTEGER NOT NULL,
+    start_sample   INTEGER NOT NULL,
+    end_sample     INTEGER NOT NULL,
+    signed_at      TEXT NOT NULL,
+    revoked_at     TEXT
+);
+-- 转正单：办理单号全档唯一；同号同稿重送得原结果，同号换稿拒绝。
+CREATE TABLE IF NOT EXISTS promotions (
+    request_id     TEXT PRIMARY KEY,
+    draft_version  INTEGER NOT NULL,
+    status         TEXT NOT NULL,          -- completed | rejected
+    public_version INTEGER,
+    created_at     TEXT NOT NULL,
+    response_json  TEXT NOT NULL
+);
 """
 
 
@@ -240,6 +292,18 @@ class ArchiveBackend:
             conn.execute(
                 "INSERT OR IGNORE INTO program_meta(id, current_version) VALUES (1, NULL)"
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO script_segment_seq(id, next_seg_id) "
+                "VALUES (1, 1)"
+            )
+            # 旧库迁移：公开版片段补登其在稿件修订历史中的片段编号
+            # （直接发布的旧版没有对应稿件，值为 NULL）。
+            cols = [r["name"] for r in conn.execute(
+                "PRAGMA table_info(program_segments)").fetchall()]
+            if "seg_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE program_segments ADD COLUMN seg_id INTEGER"
+                )
             conn.commit()
         finally:
             conn.close()
@@ -1767,8 +1831,8 @@ class ArchiveBackend:
                 conn.close()
 
     # ---------------- 发布 ----------------
-    def publish_program(self, payload: dict) -> dict:
-        segments = payload.get("segments") if isinstance(payload, dict) else None
+    def _parse_publish_segments(self, segments):
+        """解析并结构校验发布/转正用片段（既有发布路径的片段不带 seg_id）。"""
         if not isinstance(segments, list) or not segments:
             raise ValueError("segments 必须是非空列表")
         parsed = []
@@ -1788,12 +1852,15 @@ class ArchiveBackend:
                 )
             if ps < 0:
                 raise ValueError("第 %d 段节目起点无效：program_start 须 >= 0" % i)
-            parsed.append({
+            item = {
                 "recording_id": rid,
                 "source_start": s0,
                 "source_end": s1,
                 "program_start": ps,
-            })
+            }
+            if seg.get("seg_id") is not None:
+                item["seg_id"] = _require_int("seg_id", seg.get("seg_id"))
+            parsed.append(item)
         program_samples = max(
             p["program_start"] + (p["source_end"] - p["source_start"]) for p in parsed
         )
@@ -1801,10 +1868,15 @@ class ArchiveBackend:
             raise ValueError(
                 "节目长度超出上限 %d 样本" % exhibition.MAX_PROGRAM_SAMPLES
             )
-        involved = sorted({p["recording_id"] for p in parsed})
+        return parsed, program_samples
 
-        # 1) 名单检查：参与发布的录音须至少登记一位权利人。
-        #    名单只增不减（冻结后不能加），锁外预检即可，事务内再正式冻结。
+    def _publish_preflight(self, parsed):
+        """发布前检查（锁外）：名单/除藏预检、档案校验 + WAV 格式检查。
+
+        返回 {recording_id: (pcm_bytes, n_samples)}；download() 无法通过档案
+        校验时抛 ConflictError，parse_wav 格式不符时抛 ValueError。
+        """
+        involved = sorted({p["recording_id"] for p in parsed})
         conn = self._connect()
         try:
             for rid in involved:
@@ -1826,10 +1898,6 @@ class ArchiveBackend:
                     )
         finally:
             conn.close()
-
-        # 2) 档案校验 + WAV 格式检查（锁外 HTTP；按录音缓存）。
-        #    download() 无法通过档案校验时抛 ConflictError -> 发布失败；
-        #    parse_wav 格式不符时抛 ValueError -> 发布失败。
         pcm_by_rid = {}
         for rid in involved:
             data, _meta = self.download(rid)
@@ -1841,85 +1909,90 @@ class ArchiveBackend:
                     "第 %d 段源区间超出录音样本数（%d）：[%d, %d)"
                     % (i, n_samples, p["source_start"], p["source_end"])
                 )
+        return pcm_by_rid
 
-        # 3) 锁内事务：冻结名单、建版、快照有效许可、写片段文件与行、切换节目地址。
-        #    任一步失败整体回滚，播放地址仍指向原版。
-        with self.lock:
-            conn = self._connect()
-            written = []
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                # 锁内复查除藏状态：锁外下载校验之后、本事务之前受理的除藏
-                # 也必须拦住，保证正在办理的发布不会把已除藏内容写进新版，
-                # 也不会在 programs/ 留下未计入素材（异常时整体回滚并清理文件）。
-                for rid in involved:
-                    if conn.execute(
-                        "SELECT 1 FROM deaccessions WHERE recording_id=?", (rid,)
-                    ).fetchone():
-                        raise ConflictError(
-                            "档案 %s 已受理永久除藏，不能再被新节目采用" % rid
-                        )
-                for rid in involved:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO rights_frozen(recording_id, frozen_at) "
-                        "VALUES (?, ?)",
-                        (rid, now_iso()),
-                    )
-                cur = conn.execute(
-                    "INSERT INTO program_versions(published_at, program_samples, "
-                    "segment_count) VALUES (?, ?, ?)",
-                    (now_iso(), program_samples, len(parsed)),
+    def _commit_program_version(self, conn, parsed, program_samples, pcm_by_rid,
+                                event_detail):
+        """锁内事务体：冻结名单、建版、快照许可、写片段文件与行、切换节目地址。
+
+        调用方须已持有 self.lock 并开启 BEGIN IMMEDIATE；异常时本方法清理
+        已写文件并继续抛出，由调用方回滚事务。
+        """
+        involved = sorted({p["recording_id"] for p in parsed})
+        for rid in involved:
+            # 锁内复查除藏状态：锁外下载校验之后、本事务之前受理的除藏
+            # 也必须拦住，保证正在办理的发布不会把已除藏内容写进新版，
+            # 也不会在 programs/ 留下未计入素材（异常时整体回滚并清理文件）。
+            if conn.execute(
+                "SELECT 1 FROM deaccessions WHERE recording_id=?", (rid,)
+            ).fetchone():
+                raise ConflictError(
+                    "档案 %s 已受理永久除藏，不能再被新节目采用" % rid
                 )
-                version_id = cur.lastrowid
-                for rid in involved:
-                    for row in conn.execute(
-                        "SELECT license_id FROM licenses WHERE recording_id=? "
-                        "AND revoked_at IS NULL",
-                        (rid,),
-                    ).fetchall():
-                        conn.execute(
-                            "INSERT OR IGNORE INTO version_licenses(version_id, "
-                            "license_id) VALUES (?, ?)",
-                            (version_id, row["license_id"]),
-                        )
-                pdir = self._programs_dir()
-                for idx, p in enumerate(parsed):
-                    pcm, _n = pcm_by_rid[p["recording_id"]]
-                    chunk = pcm[2 * p["source_start"]: 2 * p["source_end"]]
-                    fname = "v%d_seg%d.pcm" % (version_id, idx)
-                    fpath = os.path.join(pdir, fname)
-                    tmp = fpath + ".tmp"
-                    with open(tmp, "wb") as f:
-                        f.write(chunk)
-                    os.replace(tmp, fpath)
-                    written.append(fpath)
-                    conn.execute(
-                        "INSERT INTO program_segments(version_id, seg_index, "
-                        "recording_id, source_start, source_end, program_start, "
-                        "pcm_file) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (version_id, idx, p["recording_id"], p["source_start"],
-                         p["source_end"], p["program_start"], fname),
-                    )
+        for rid in involved:
+            conn.execute(
+                "INSERT OR IGNORE INTO rights_frozen(recording_id, frozen_at) "
+                "VALUES (?, ?)",
+                (rid, now_iso()),
+            )
+        cur = conn.execute(
+            "INSERT INTO program_versions(published_at, program_samples, "
+            "segment_count) VALUES (?, ?, ?)",
+            (now_iso(), program_samples, len(parsed)),
+        )
+        version_id = cur.lastrowid
+        for rid in involved:
+            for row in conn.execute(
+                "SELECT license_id FROM licenses WHERE recording_id=? "
+                "AND revoked_at IS NULL",
+                (rid,),
+            ).fetchall():
                 conn.execute(
-                    "UPDATE program_meta SET current_version=? WHERE id=1",
-                    (version_id,),
+                    "INSERT OR IGNORE INTO version_licenses(version_id, "
+                    "license_id) VALUES (?, ?)",
+                    (version_id, row["license_id"]),
                 )
-                self._log(conn, "program_published", {
-                    "version": version_id,
-                    "program_samples": program_samples,
-                    "segments": [dict(p) for p in parsed],
-                })
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                for fpath in written:
-                    try:
-                        os.remove(fpath)
-                    except OSError:
-                        pass
-                raise
-            finally:
-                conn.close()
+        pdir = self._programs_dir()
+        written = []
+        try:
+            for idx, p in enumerate(parsed):
+                pcm, _n = pcm_by_rid[p["recording_id"]]
+                chunk = pcm[2 * p["source_start"]: 2 * p["source_end"]]
+                fname = "v%d_seg%d.pcm" % (version_id, idx)
+                fpath = os.path.join(pdir, fname)
+                tmp = fpath + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(chunk)
+                os.replace(tmp, fpath)
+                written.append(fpath)
+                conn.execute(
+                    "INSERT INTO program_segments(version_id, seg_index, "
+                    "recording_id, source_start, source_end, program_start, "
+                    "pcm_file, seg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (version_id, idx, p["recording_id"], p["source_start"],
+                     p["source_end"], p["program_start"], fname, p.get("seg_id")),
+                )
+            conn.execute(
+                "UPDATE program_meta SET current_version=? WHERE id=1",
+                (version_id,),
+            )
+            detail = {
+                "version": version_id,
+                "program_samples": program_samples,
+                "segments": [dict(p) for p in parsed],
+            }
+            detail.update(event_detail)
+            self._log(conn, "program_published", detail)
+        except Exception:
+            for fpath in written:
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+            raise
+        return version_id
+
+    def _publish_response(self, version_id, parsed, program_samples):
         return {
             "status": "published",
             "version": version_id,
@@ -1929,6 +2002,49 @@ class ArchiveBackend:
             "program_url": "/program",
             "version_url": "/program/versions/%d" % version_id,
         }
+
+    def publish_program(self, payload: dict) -> dict:
+        """既有直接发布入口：不经过稿件版本，行为保持不变。"""
+        segments = payload.get("segments") if isinstance(payload, dict) else None
+        parsed, program_samples = self._parse_publish_segments(segments)
+        pcm_by_rid = self._publish_preflight(parsed)
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                version_id = self._commit_program_version(
+                    conn, parsed, program_samples, pcm_by_rid,
+                    {"via": "direct_publish"},
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return self._publish_response(version_id, parsed, program_samples)
+
+    def _publish_from_segments(self, parsed, program_samples, event_detail):
+        """走完整既有发布条件（预检 + 锁内事务），供转正复用。
+
+        转正外层持有全局重入锁，本方法再入锁不会自死锁；不持锁调用时
+        与直接发布的并发语义一致。
+        """
+        pcm_by_rid = self._publish_preflight(parsed)
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                version_id = self._commit_program_version(
+                    conn, parsed, program_samples, pcm_by_rid, event_detail,
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return self._publish_response(version_id, parsed, program_samples)
 
     # ---------------- 播放视图 ----------------
     def program_view(self, version_id=None):
@@ -2172,6 +2288,563 @@ class ArchiveBackend:
         }
 
 
+    # ================= 协作审听：稿件版本 / 合稿 / 审听 / 转正 =================
+    # ---------- 版本图与片段装载（只读连接） ----------
+    def _load_version_parents(self, conn):
+        """装载整个稿件版本 DAG：{version_id: [parent_a, parent_b(如有)]}。"""
+        parents = {}
+        for r in conn.execute(
+            "SELECT version_id, parent_a, parent_b FROM script_versions"
+        ).fetchall():
+            ps = []
+            if r["parent_a"] is not None:
+                ps.append(r["parent_a"])
+            if r["parent_b"] is not None:
+                ps.append(r["parent_b"])
+            parents[r["version_id"]] = ps
+        return parents
+
+    def _load_segments(self, conn, version_id):
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT seg_id, recording_id, source_start, source_end, "
+                "program_start FROM script_segments WHERE version_id=? "
+                "ORDER BY seg_index",
+                (version_id,),
+            ).fetchall()
+        ]
+
+    def _load_all_scripts(self, conn):
+        """一次性装载版本图、各版片段与节目长度（审听状态查询只用这些坐标）。"""
+        parents = self._load_version_parents(conn)
+        segments_by_version = {}
+        lengths = {}
+        for vid in parents:
+            segs = self._load_segments(conn, vid)
+            segments_by_version[vid] = segs
+            lengths[vid] = collab.program_length(segs)
+        return parents, segments_by_version, lengths
+
+    def _require_version(self, conn, version_id):
+        row = conn.execute(
+            "SELECT * FROM script_versions WHERE version_id=?", (version_id,)
+        ).fetchone()
+        if not row:
+            raise NotFoundError("稿件版本不存在: %s" % version_id)
+        return row
+
+    def _version_detail(self, conn, row):
+        vid = row["version_id"]
+        segs = self._load_segments(conn, vid)
+        parents = ([row["parent_a"]] if row["parent_a"] is not None else [])
+        if row["parent_b"] is not None:
+            parents.append(row["parent_b"])
+        return {
+            "version_id": vid,
+            "created_at": row["created_at"],
+            "parents": parents,
+            "merge_base": row["merge_base"],
+            "origin": row["origin"],
+            "note": row["note"],
+            "program_samples": collab.program_length(segs),
+            "segments": segs,
+        }
+
+    # ---------- 另存：从任一存稿增删改片段，原稿不变 ----------
+    def save_script(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是对象")
+        if "based_on" not in payload:
+            raise ValueError("based_on 必填：从哪个存稿另存（首版传 null）")
+        based_on = payload["based_on"]
+        if based_on is not None:
+            based_on = _require_int("based_on", based_on)
+        raw_segments = payload.get("segments")
+        if not isinstance(raw_segments, list):
+            raise ValueError("segments 必须是列表（可以为空）")
+        # 结构校验（坐标、区间、长度上限），不合法不产生新版。
+        collab.validate_segments(raw_segments)
+        note = payload.get("note")
+        if note is not None and not isinstance(note, str):
+            raise ValueError("note 必须是字符串")
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if based_on is not None:
+                    base_row = conn.execute(
+                        "SELECT 1 FROM script_versions WHERE version_id=?",
+                        (based_on,),
+                    ).fetchone()
+                    if not base_row:
+                        raise NotFoundError("底稿版本不存在: %s" % based_on)
+                existing_ids = {
+                    r["seg_id"]
+                    for r in conn.execute("SELECT seg_id FROM script_segments").fetchall()
+                }
+                referenced = set()
+                prepared = []
+                for i, seg in enumerate(raw_segments):
+                    rid = seg["recording_id"]
+                    if not conn.execute(
+                        "SELECT 1 FROM recordings WHERE recording_id=?", (rid,)
+                    ).fetchone():
+                        raise NotFoundError(
+                            "第 %d 段引用了未登记的录音: %s" % (i, rid)
+                        )
+                    seg_id = seg.get("seg_id")
+                    if seg_id is not None:
+                        if seg_id not in existing_ids:
+                            raise ValueError(
+                                "片段编号 %d 在修订历史中不存在" % seg_id
+                            )
+                        if seg_id in referenced:
+                            raise collab.CollabError(
+                                "片段编号 %d 在同一版内重复出现" % seg_id
+                            )
+                        referenced.add(seg_id)
+                    prepared.append({
+                        "seg_id": seg_id,
+                        "recording_id": rid,
+                        "source_start": seg["source_start"],
+                        "source_end": seg["source_end"],
+                        "program_start": seg["program_start"],
+                    })
+                cur = conn.execute(
+                    "INSERT INTO script_versions(created_at, parent_a, parent_b, "
+                    "merge_base, origin, note) VALUES (?, ?, NULL, NULL, 'save', ?)",
+                    (now_iso(), based_on, note),
+                )
+                version_id = cur.lastrowid
+                for idx, p in enumerate(prepared):
+                    if p["seg_id"] is None:
+                        # 新增片段：取全局序列编号，历史中不重复分配、永不复用。
+                        cur = conn.execute(
+                            "UPDATE script_segment_seq SET next_seg_id = next_seg_id + 1 "
+                            "WHERE id = 1 RETURNING next_seg_id - 1"
+                        )
+                        p["seg_id"] = cur.fetchone()[0]
+                    # 旧片段改字段或原样保留：沿用原编号，在本版写一行。
+                    conn.execute(
+                        "INSERT INTO script_segments(seg_id, version_id, seg_index, "
+                        "recording_id, source_start, source_end, program_start) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (p["seg_id"], version_id, idx, p["recording_id"],
+                         p["source_start"], p["source_end"], p["program_start"]),
+                    )
+                self._log(conn, "script_saved", {
+                    "version_id": version_id, "based_on": based_on,
+                    "segment_count": len(prepared),
+                })
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "status": "saved",
+            "version_id": version_id,
+            "based_on": based_on,
+            "program_samples": collab.program_length(prepared),
+            "segments": prepared,
+        }
+
+    def get_script(self, version_id):
+        version_id = _require_int("version_id", version_id)
+        conn = self._connect()
+        try:
+            row = self._require_version(conn, version_id)
+            return self._version_detail(conn, row)
+        finally:
+            conn.close()
+
+    def list_scripts(self):
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM script_versions ORDER BY version_id"
+            ).fetchall()
+            return {"versions": [self._version_detail(conn, r) for r in rows]}
+        finally:
+            conn.close()
+
+    # ---------- 合稿：三方合并，冲突必须先选边 ----------
+    def merge_scripts(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是对象")
+        left_id = _require_int("left_version", payload.get("left_version"))
+        right_id = _require_int("right_version", payload.get("right_version"))
+        base_id = _require_int("merge_base", payload.get("merge_base"))
+        request_id = payload.get("request_id")
+        if request_id is not None and not isinstance(request_id, str):
+            raise ValueError("request_id 必须是字符串")
+        choices = payload.get("choices") or {}
+        if not isinstance(choices, dict):
+            raise ValueError("choices 必须是 seg_id -> left/right 的对象")
+        norm_choices = {}
+        for k, v in choices.items():
+            try:
+                sid = int(k)
+            except (TypeError, ValueError):
+                raise ValueError("choices 的键必须是片段编号: %r" % k)
+            if v not in ("left", "right"):
+                raise ValueError("片段 %s 的选边只能是 left 或 right" % sid)
+            norm_choices[sid] = v
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                # 合稿办理单幂等：同号重放返回原合稿结果。
+                if request_id is not None:
+                    dup = conn.execute(
+                        "SELECT * FROM script_versions WHERE merge_request_id=?",
+                        (request_id,),
+                    ).fetchone()
+                    if dup:
+                        conn.commit()
+                        return {
+                            "status": "already_merged",
+                            **self._version_detail(conn, dup),
+                        }
+                for vid in (left_id, right_id, base_id):
+                    self._require_version(conn, vid)
+                if left_id == right_id:
+                    raise collab.CollabError("合稿的两版不能相同")
+                parents = self._load_version_parents(conn)
+                try:
+                    collab.assert_base_is_lca(
+                        parents, base_id, left_id, right_id
+                    )
+                except collab.BaseNotLcaError as exc:
+                    raise ConflictError(str(exc))
+                base_segs = self._load_segments(conn, base_id)
+                left_segs = self._load_segments(conn, left_id)
+                right_segs = self._load_segments(conn, right_id)
+                try:
+                    merged = collab.three_way_merge(
+                        base_segs, left_segs, right_segs, norm_choices
+                    )
+                except collab.MergeConflict as exc:
+                    # 冲突未解决：不产生合稿版，完整指出冲突位置供编辑选边。
+                    conn.rollback()
+                    return {
+                        "status": "conflict",
+                        "conflicts": exc.conflicts,
+                        "left_version": left_id,
+                        "right_version": right_id,
+                        "merge_base": base_id,
+                    }
+                # 结果再做坐标与长度上限校验（不合法不产生合稿版）。
+                collab.validate_segments(merged)
+                all_ids = {
+                    r["seg_id"]
+                    for r in conn.execute(
+                        "SELECT seg_id FROM script_segments"
+                    ).fetchall()
+                }
+                cur = conn.execute(
+                    "INSERT INTO script_versions(created_at, parent_a, parent_b, "
+                    "merge_base, origin, note, merge_request_id) "
+                    "VALUES (?, ?, ?, ?, 'merge', ?, ?)",
+                    (now_iso(), left_id, right_id, base_id,
+                     payload.get("note"), request_id),
+                )
+                version_id = cur.lastrowid
+                for idx, seg in enumerate(merged):
+                    if seg["seg_id"] not in all_ids:
+                        raise RuntimeError("合稿片段编号缺失: %s" % seg["seg_id"])
+                    conn.execute(
+                        "INSERT INTO script_segments(seg_id, version_id, seg_index, "
+                        "recording_id, source_start, source_end, program_start) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (seg["seg_id"], version_id, idx, seg["recording_id"],
+                         seg["source_start"], seg["source_end"],
+                         seg["program_start"]),
+                    )
+                self._log(conn, "script_merged", {
+                    "version_id": version_id, "left": left_id, "right": right_id,
+                    "merge_base": base_id, "request_id": request_id,
+                })
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM script_versions WHERE version_id=?", (version_id,)
+                ).fetchone()
+                return {"status": "merged", **self._version_detail(conn, row)}
+            finally:
+                conn.close()
+
+    # ---------- 审听意见：签署 / 撤回 ----------
+    def sign_review(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是对象")
+        version_id = _require_int("version_id", payload.get("version_id"))
+        start = _require_int("start", payload.get("start"))
+        end = _require_int("end", payload.get("end"))
+        if start < 0 or end <= start:
+            raise ValueError("无效区间：须满足 0 <= start < end（左闭右开）")
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_version(conn, version_id)
+                segs = self._load_segments(conn, version_id)
+                length = collab.program_length(segs)
+                if end > length:
+                    raise ValueError(
+                        "审听区间超出该版节目长度 %d：[%d, %d)"
+                        % (length, start, end)
+                    )
+                cur = conn.execute(
+                    "INSERT INTO script_reviews(version_id, start_sample, "
+                    "end_sample, signed_at) VALUES (?, ?, ?, ?)",
+                    (version_id, start, end, now_iso()),
+                )
+                review_id = cur.lastrowid
+                self._log(conn, "review_signed", {
+                    "review_id": review_id, "version_id": version_id,
+                    "start": start, "end": end,
+                })
+                conn.commit()
+                return {
+                    "status": "signed",
+                    "review_id": review_id,
+                    "version_id": version_id,
+                    "start": start,
+                    "end": end,
+                }
+            finally:
+                conn.close()
+
+    def revoke_review(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是对象")
+        review_id = _require_int("review_id", payload.get("review_id"))
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM script_reviews WHERE review_id=?", (review_id,)
+                ).fetchone()
+                if not row:
+                    raise NotFoundError("审听意见不存在: %s" % review_id)
+                if row["revoked_at"] is not None:
+                    # 撤回永久；重复撤回按原结果返回，不改变任何历史回执。
+                    return {
+                        "status": "already_revoked",
+                        "review_id": review_id,
+                        "revoked_at": row["revoked_at"],
+                    }
+                ts = now_iso()
+                conn.execute(
+                    "UPDATE script_reviews SET revoked_at=? WHERE review_id=?",
+                    (ts, review_id),
+                )
+                self._log(conn, "review_revoked", {"review_id": review_id})
+                conn.commit()
+                return {
+                    "status": "revoked",
+                    "review_id": review_id,
+                    "revoked_at": ts,
+                }
+            finally:
+                conn.close()
+
+    def list_reviews(self, version_id=None, include_revoked=False):
+        conn = self._connect()
+        try:
+            sql = "SELECT * FROM script_reviews"
+            clauses, params = [], []
+            if version_id is not None:
+                clauses.append("version_id=?")
+                params.append(version_id)
+            if not include_revoked:
+                clauses.append("revoked_at IS NULL")
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY review_id"
+            return [
+                {
+                    "review_id": r["review_id"],
+                    "version_id": r["version_id"],
+                    "start": r["start_sample"],
+                    "end": r["end_sample"],
+                    "signed_at": r["signed_at"],
+                    "revoked_at": r["revoked_at"],
+                    "active": r["revoked_at"] is None,
+                }
+                for r in conn.execute(sql, params).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    # ---------- 审听状态：有效意见 + 待审空档（不读柜、不混音） ----------
+    def review_status(self, version_id):
+        version_id = _require_int("version_id", version_id)
+        conn = self._connect()
+        try:
+            self._require_version(conn, version_id)
+            parents, segments_by_version, lengths = self._load_all_scripts(conn)
+            active = [
+                (r["review_id"], r["version_id"],
+                 r["start_sample"], r["end_sample"])
+                for r in conn.execute(
+                    "SELECT review_id, version_id, start_sample, end_sample "
+                    "FROM script_reviews WHERE revoked_at IS NULL ORDER BY review_id"
+                ).fetchall()
+            ]
+            status = collab.review_status(
+                parents, segments_by_version, lengths, active, version_id
+            )
+            signed_rows = conn.execute(
+                "SELECT review_id, start_sample, end_sample, signed_at, revoked_at "
+                "FROM script_reviews WHERE version_id=? ORDER BY review_id",
+                (version_id,),
+            ).fetchall()
+            status["signed_here"] = [
+                {
+                    "review_id": r["review_id"],
+                    "start": r["start_sample"],
+                    "end": r["end_sample"],
+                    "signed_at": r["signed_at"],
+                    "active": r["revoked_at"] is None,
+                }
+                for r in signed_rows
+            ]
+            return status
+        finally:
+            conn.close()
+
+    # ---------- 转正：审完的稿件切换为公开节目 ----------
+    def promote_program(self, payload: dict) -> tuple:
+        """把整份审完的稿件转为公开版（办理单制，幂等）。
+
+        返回 (http_status, response)。转正与意见撤回共用一把全局锁，
+        并发时以一个完整的办理先后为准；失败不改变公开节目。
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是对象")
+        request_id = payload.get("request_id")
+        if not request_id or not isinstance(request_id, str):
+            raise ValueError("转正必须带稳定办理单号 request_id")
+        draft_id = _require_int("draft_version", payload.get("draft_version"))
+        # 整个办理过程串行：审阅覆盖判定、发布、回执落库在同一把锁内完成，
+        # 期间的意见撤回只能排在本次办理之前或之后，不会穿插。
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT * FROM promotions WHERE request_id=?", (request_id,)
+                ).fetchone()
+                if existing:
+                    # 同号重送同一稿 -> 原结果；同号换稿 -> 拒绝。
+                    if existing["draft_version"] != draft_id:
+                        raise ConflictError(
+                            "转正单号 %s 已用于稿件版本 %s，同号换稿拒绝"
+                            % (request_id, existing["draft_version"])
+                        )
+                    return 200, json.loads(existing["response_json"])
+                self._require_version(conn, draft_id)
+                parents, segments_by_version, lengths = self._load_all_scripts(conn)
+                active = [
+                    (r["review_id"], r["version_id"],
+                     r["start_sample"], r["end_sample"])
+                    for r in conn.execute(
+                        "SELECT review_id, version_id, start_sample, end_sample "
+                        "FROM script_reviews WHERE revoked_at IS NULL"
+                    ).fetchall()
+                ]
+                status = collab.review_status(
+                    parents, segments_by_version, lengths, active, draft_id
+                )
+                if not status["fully_covered"]:
+                    reason = {
+                        "status": "rejected",
+                        "reason": "稿件从开头到结尾（含静音处）未被有效审听意见完全覆盖",
+                        "request_id": request_id,
+                        "draft_version": draft_id,
+                        "gaps": status["gaps"],
+                    }
+                    conn.execute(
+                        "INSERT INTO promotions(request_id, draft_version, status, "
+                        "public_version, created_at, response_json) "
+                        "VALUES (?, ?, 'rejected', NULL, ?, ?)",
+                        (request_id, draft_id, now_iso(),
+                         json.dumps(reason, ensure_ascii=False)),
+                    )
+                    self._log(conn, "promotion_rejected", {
+                        "request_id": request_id, "draft_version": draft_id,
+                        "gaps": status["gaps"],
+                    })
+                    conn.commit()
+                    return 409, reason
+                review_basis = {
+                    "draft_version": draft_id,
+                    "basis_at": now_iso(),
+                    "valid_reviews": status["valid_reviews"],
+                }
+                draft_segments = segments_by_version[draft_id]
+                conn.commit()
+            finally:
+                conn.close()
+
+            # 既有发布条件（名单/除藏预检、档案校验、WAV 检查、长度上限）。
+            # 任一步抛错 -> 不写转正单、不产生公开版，公开节目保持原样。
+            parsed, program_samples = self._parse_publish_segments(draft_segments)
+            publish_result = self._publish_from_segments(
+                parsed, program_samples,
+                {"via": "promotion", "request_id": request_id,
+                 "draft_version": draft_id},
+            )
+
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                again = conn.execute(
+                    "SELECT * FROM promotions WHERE request_id=?", (request_id,)
+                ).fetchone()
+                if again:  # 理论上不会发生（单号在锁内已判重），保守处理。
+                    return 200, json.loads(again["response_json"])
+                receipt = {
+                    "status": "promoted",
+                    "request_id": request_id,
+                    "draft_version": draft_id,
+                    "public_version": publish_result["version"],
+                    "published_at": now_iso(),
+                    "review_basis": review_basis,
+                    "publish": publish_result,
+                }
+                conn.execute(
+                    "INSERT INTO promotions(request_id, draft_version, status, "
+                    "public_version, created_at, response_json) "
+                    "VALUES (?, ?, 'completed', ?, ?, ?)",
+                    (request_id, draft_id, publish_result["version"],
+                     receipt["published_at"],
+                     json.dumps(receipt, ensure_ascii=False)),
+                )
+                self._log(conn, "promotion_completed", {
+                    "request_id": request_id, "draft_version": draft_id,
+                    "public_version": publish_result["version"],
+                })
+                conn.commit()
+                return 200, receipt
+            finally:
+                conn.close()
+
+    def list_promotions(self, request_id=None):
+        conn = self._connect()
+        try:
+            sql = "SELECT * FROM promotions"
+            params = []
+            if request_id:
+                sql += " WHERE request_id=?"
+                params.append(request_id)
+            sql += " ORDER BY created_at"
+            return [json.loads(r["response_json"])
+                    for r in conn.execute(sql, params).fetchall()]
+        finally:
+            conn.close()
+
 class ConflictError(Exception):
     pass
 
@@ -2329,6 +3002,43 @@ def make_handler(backend: ArchiveBackend, public_base_url: str):
                     ))
                 else:
                     self._json(404, {"error": "未知路径"})
+            # ---------------- 协作审听：稿件 / 合稿 / 审听 / 转正 ----------------
+            elif method == "POST" and path == "/scripts":
+                self._json(200, b.save_script(self._json_body()))
+            elif method == "GET" and path == "/scripts":
+                self._json(200, b.list_scripts())
+            elif method == "GET" and path.startswith("/scripts/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 2:
+                    self._json(200, b.get_script(int(parts[1])))
+                elif len(parts) == 3 and parts[2] == "reviews":
+                    include = qs.get("include_revoked", ["0"])[0] in ("1", "true")
+                    self._json(200, {"reviews": b.list_reviews(
+                        int(parts[1]), include_revoked=include)})
+                elif len(parts) == 3 and parts[2] == "review-status":
+                    self._json(200, b.review_status(int(parts[1])))
+                else:
+                    self._json(404, {"error": "未知路径"})
+            elif method == "POST" and path == "/scripts/merge":
+                resp = b.merge_scripts(self._json_body())
+                # 未解决冲突返回 409 并完整列出冲突位置；成功/幂等重放返回 200。
+                self._json(409 if resp.get("status") == "conflict" else 200, resp)
+            elif method == "POST" and path == "/reviews":
+                self._json(200, b.sign_review(self._json_body()))
+            elif method == "POST" and path == "/reviews/revoke":
+                self._json(200, b.revoke_review(self._json_body()))
+            elif method == "GET" and path == "/reviews":
+                include = qs.get("include_revoked", ["0"])[0] in ("1", "true")
+                vid = qs.get("version_id", [None])[0]
+                self._json(200, {"reviews": b.list_reviews(
+                    int(vid) if vid is not None else None,
+                    include_revoked=include)})
+            elif method == "POST" and path == "/promotions":
+                code, resp = b.promote_program(self._json_body())
+                self._json(code, resp)
+            elif method == "GET" and path == "/promotions":
+                self._json(200, {"promotions": b.list_promotions(
+                    qs.get("request_id", [None])[0])})
             else:
                 self._json(404, {"error": "未知路径: %s %s" % (method, path)})
 

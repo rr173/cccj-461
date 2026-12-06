@@ -10,6 +10,9 @@
   固定版次、字节范围播放与强 ETag；撤权后历史版立即去掉对应贡献，长度与位置不变。
 - 永久除藏：按移交约定以办理单永久除藏一份录音——受理即停止下载/入藏/补存/新节目采用，
   逐柜实际核实清除（含未入账分片），柜失联不误报完成，恢复上线后凭原单结案。
+- 协作审听：两位剪辑员从同一底稿各自另存、三方合稿（冲突须选边），审听意见只针对剪辑
+  编排并沿版本来历传播（挪位置/换来源/叠音即失效，长静音不增加判定工作量），全轴覆盖
+  且满足既有发布条件后凭办理单转正为公开版；幂等可重放，撤回不改历史回执，重启可续办。
 
 ---
 
@@ -19,20 +22,24 @@
 archive/
   shards.py      分片切分 / 校验 / XOR 重建（纯函数，无 IO）
   cabinet.py     本地柜服务（独立进程、独立目录、故障注入接口）
-  server.py      管理后端（SQLite、幂等请求、退架冗余核算、恢复下载、展陈服务）
+  server.py      管理后端（SQLite、幂等请求、退架冗余核算、恢复下载、展陈服务、协作审听）
   exhibition.py  展陈节目：WAV 解析/生成、区间运算、按授权视图窗口化混音（纯函数）
+  collab.py      协作审听：版本 DAG、三方合稿、LCA 校验、审听意见沿来历传播（纯函数）
   client.py      标准库 HTTP 小客户端
 tests/
-  test_archive.py      15 个端到端测试（迁移与退架）
-  test_exhibition.py   10 个端到端测试（展陈服务）
-  test_deaccession.py  13 个端到端测试（永久除藏）
+  test_archive.py        15 个端到端测试（迁移与退架）
+  test_exhibition.py     10 个端到端测试（展陈服务）
+  test_deaccession.py    13 个端到端测试（永久除藏）
+  test_collaboration.py  17 个端到端测试（协作审听）
 scripts/
   start_all.sh / stop_all.sh   真实进程一键启停
   curl_demo.sh                 curl 走查核心接口
   curl_deaccession.sh          curl 走查永久除藏接口
+  curl_collaboration.sh        curl 走查协作审听接口
 demo.py             进程内完整剧情演示（停柜/损坏/丢回复/退架/恢复）
 demo_exhibition.py  展陈剧情演示（叠放混音/撤权前后/旧 ETag 续传）
 demo_deaccession.py 除藏剧情演示（柜失联待确认/恢复上线结案/其他录音仍播）
+demo_collaboration.py 协作审听剧情演示（另存/合稿冲突选边/意见传播/转正）
 run_tests.py   一键复跑全部测试
 ```
 
@@ -231,7 +238,7 @@ python3 -m archive.server --db ./run/data/archive.db --port 8080 \
 
 ---
 
-## 7. 测试覆盖（`run_tests.py`，38 项）
+## 7. 测试覆盖（`run_tests.py`，55 项）
 
 迁移与退架（`tests/test_archive.py`，15 项）：
 奇数长度补零与三种两两重建、原件下载、停柜+损坏仍恢复、无原件 XOR 重建补存、
@@ -253,6 +260,16 @@ python3 -m archive.server --db ./run/data/archive.db --port 8080 \
 同号同档续办与同号改档/重复立单拒绝、迟到补存与重新入藏不能写回、
 后端重启后续办、馆内节目片段清除且其他录音素材与版次保留、
 删除授权核验（伪造/越范围删除被拒）、受理后发布失败不留未计入素材。
+
+协作审听（`tests/test_collaboration.py`，17 项）：
+另存版本与全局片段编号（原稿不变、编号不复用）、单边增删改直接合稿、
+同片段不同字段改动同时纳入、同字段冲突与删除/修改冲突的选边消解、
+底稿必须是最近共同底稿（LCA）、坐标不合法与长度上限拦截、合稿保留两版来历、
+审听意见的来历路径有效性（无来历不借、挪位置/换来源/叠音分段失效、静音须覆盖）、
+合稿从不同父稿继承不同区间且不借平行稿意见、旧稿补签流向后代、
+按版查有效意见与待审空档、长静音判定耗时与样本数无关、多次分支合回不穷举路径、
+全轴覆盖且满足发布条件才转正、转正幂等与同号换稿拒绝、撤回不改历史回执、
+转正与撤回并发串行、发布失败不切换公开节目、重启持久化与直接发布入口保留。
 
 ---
 
@@ -441,5 +458,124 @@ curl -s -XPOST localhost:8080/supplements \
 curl -s localhost:8080/program/versions/1 -o v1.wav
 curl -s 'localhost:8080/program/versions/1/sources?start=0&end=12000'
 ```
+
+一键走查：`./scripts/start_all.sh` 之后执行 `./scripts/curl_deaccession.sh`。
+
+---
+
+## 10. 协作审听：稿件版本、三方合稿、审听意见与转正
+
+两位剪辑员从同一份存稿各自修改。系统把每份剪辑编排存为**不可变的稿件版本**，
+另存产生单父版本、合稿产生双父版本，整体构成一张版本 DAG；片段编号 `seg_id`
+在整份稿的修订历史中**全局唯一、不重复分配、永不复用**（删除只是新版本不再引用）。
+
+### 10.1 数据模型与坐标
+
+- 片段沿用节目坐标：`recording_id`（馆藏编号）、`source_start/source_end`
+  （源样本区间，左闭右开）、`program_start`（节目起点）。
+- 版本只增不改：`POST /scripts` 从任一存稿增、删、改片段后另存为新版，原稿不变；
+  新增片段不带 `seg_id`，由后端分配全局编号；旧片段带原编号表示改字段或保留，
+  不出现在片段表里即视为删除。
+- 结构校验（整数、左闭右开、非负起点、节目长度不超过
+  `MAX_PROGRAM_SAMPLES`）在另存与合稿时执行；源区间是否超出原录音样本数在
+  转正随既有发布的档案校验 + WAV 检查完成。
+
+### 10.2 合稿（三方合并）
+
+`POST /scripts/merge`：`{left_version, right_version, merge_base, choices, request_id?}`
+
+- `merge_base` 必须是两版的**最近共同底稿**：是共同祖先，且不存在比它更新的
+  共同后代（DAG 有多个 LCA 时必须落在 LCA 集合内），否则 409。
+- 单边增、删、改直接纳入；同一旧片段两边的**不同字段**改动同时纳入。
+- 两边给**同一字段不同新值**，或一边删除另一边修改时，返回 `409` 与完整
+  `conflicts` 清单（指出 `seg_id`、字段/删除侧、两边的值），**不产生合稿版**；
+  编辑在 `choices` 里给 `seg_id -> "left"/"right"` 选边后重发即可合。
+- 冲突未解决、坐标不合法或结果超长度上限时都不落版；成功时合稿版保留
+  `parents=[left,right]` 与 `merge_base` 来历。带 `request_id` 的合稿幂等，
+  同号重放返回原合稿版（`already_merged`）。
+
+### 10.3 审听意见与来历传播
+
+审听员对某版节目长度内的样本区间签署意见，可按编号撤回；签审**只针对剪辑编排**，
+不看混音结果、不读存储柜。一条意见在目标版有效，当且仅当：
+
+> 从签署版到目标版存在一条来历路径，且沿途每版在该位置都保留相同的
+> 「片段编号、馆藏编号、源样本位置」组合。
+
+- 挪节目位置：意见跟随片段，只在源样本位置仍落在签署区间的部分有效；
+- 换来源（源区间变）或添一层叠音：相应位置组合改变，意见在该位置失效，
+  即使混音结果相同也算改动；
+- 合稿可从不同父稿继承不同区间，但平行稿（非祖先）的意见永远借不进来；
+- 允许给已有后代的旧稿补签，意见随后自然流向后代；
+- 静音处（无片段覆盖）也是节目轴的一部分，必须被意见覆盖才算审完。
+
+实现上按拓扑序逐版计算「子版相对父版编排稳定的区间」，切分点只来自片段边界：
+**判定工作量与静音样本数无关，多次分支合回也不需要枚举来历路径**。
+`GET /scripts/{id}/review-status` 只查 SQLite 坐标，返回有效意见编号及其区间、
+待审空档 `gaps` 与 `fully_covered`，全程不读柜、不混音。
+
+### 10.4 转正（办理单制）
+
+`POST /promotions`：`{request_id, draft_version}`
+
+- 只有目标稿**从开头到结尾（含静音处）都被有效意见覆盖**，且满足既有发布条件
+  （权利人名单、许可快照、档案校验、WAV 格式、长度上限、未被除藏）才切换公开节目。
+- 成功回执可查：原稿版本 `draft_version`、公开版号 `public_version`、转正当时
+  采用的审听依据 `review_basis`（意见编号与有效区间的快照）。
+- 之后撤回审听意见**不改变历史回执**，也不替代既有的许可撤回或永久除藏流程。
+- 转正与意见撤回共用后端全局锁，以一个完整的办理先后串行；同一转正单号重送
+  同一稿返回原结果，同号换稿 409；任何失败都不改变当前公开节目，也不留转正单。
+- 既有 `POST /program/publish` 直接发布入口继续可用，与稿件/审听流程并存。
+- 全部状态落 SQLite，重启后仍可继续编辑、审听或转正。
+
+### 10.5 HTTP 接口一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/scripts` | 另存稿件 `{based_on(首版null), segments, note?}`，返回新版与片段编号 |
+| `GET`  | `/scripts` | 全部稿件版本（含来历、片段、节目长度） |
+| `GET`  | `/scripts/{id}` | 单个稿件版本详情 |
+| `POST` | `/scripts/merge` | 三方合稿；冲突返回 409 + `conflicts`，选边后重发 |
+| `POST` | `/reviews` | 签署意见 `{version_id, start, end}`，返回 `review_id` |
+| `POST` | `/reviews/revoke` | 按编号撤回（重复撤回 `already_revoked`） |
+| `GET`  | `/reviews` | 意见列表（可按 `version_id` 过滤、`include_revoked=1` 含已撤回） |
+| `GET`  | `/scripts/{id}/review-status` | 有效意见编号及区间、待审空档、是否全覆盖 |
+| `GET`  | `/scripts/{id}/reviews` | 该版直接签署的意见 |
+| `POST` | `/promotions` | 转正办理（幂等单号；成功 200，覆盖不足/换稿 409，发布条件不符 400） |
+| `GET`  | `/promotions` | 转正回执列表（可按 `request_id` 过滤） |
+
+### 10.6 curl 速查
+
+```bash
+# 首版稿件（片段不带 seg_id，后端分配全局编号）
+curl -s -XPOST localhost:8080/scripts -H 'Content-Type: application/json' -d '{
+  "based_on": null,
+  "segments": [{"recording_id":"REC-1","source_start":0,"source_end":8000,"program_start":0}]}'
+
+# 从 v1 另存：旧片段带 seg_id 改字段，新片段不带 seg_id
+curl -s -XPOST localhost:8080/scripts -H 'Content-Type: application/json' -d '{
+  "based_on": 1,
+  "segments": [{"seg_id":1,"recording_id":"REC-1","source_start":0,
+                "source_end":8000,"program_start":2000}]}'
+
+# 合稿（冲突时先得 409 冲突清单，再带 choices 选边）
+curl -s -XPOST localhost:8080/scripts/merge -H 'Content-Type: application/json' -d '{
+  "left_version":2,"right_version":3,"merge_base":1,
+  "choices":{"1":"left"},"request_id":"mrg-0001"}'
+
+# 签署 / 查审听状态 / 撤回
+curl -s -XPOST localhost:8080/reviews -H 'Content-Type: application/json' \
+  -d '{"version_id":4,"start":0,"end":10000}'
+curl -s localhost:8080/scripts/4/review-status
+curl -s -XPOST localhost:8080/reviews/revoke -d '{"review_id":1}'
+
+# 全轴覆盖后转正；同号重送得原回执，同号换稿 409
+curl -s -XPOST localhost:8080/promotions -H 'Content-Type: application/json' \
+  -d '{"request_id":"PROMO-0001","draft_version":4}'
+curl -s 'localhost:8080/promotions?request_id=PROMO-0001'
+```
+
+一键走查：`./scripts/start_all.sh` 之后执行 `./scripts/curl_collaboration.sh`；
+进程内剧情演示：`python3 demo_collaboration.py`。
 
 一键走查：`./scripts/start_all.sh` 之后执行 `./scripts/curl_deaccession.sh`。
